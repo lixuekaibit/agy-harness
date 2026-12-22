@@ -48,7 +48,7 @@ def data_dir() -> Path:
             p = Path(raw).expanduser().resolve()
             p.mkdir(parents=True, exist_ok=True)
             return p
-    default_dir = Path.home() / ".gemini" / "antigravity-cli" / "agy-harness-data"
+    default_dir = Path.home() / ".gemini" / "antigravity-cli" / "plugin_data" / "agy-harness"
     default_dir.mkdir(parents=True, exist_ok=True)
     return default_dir
 

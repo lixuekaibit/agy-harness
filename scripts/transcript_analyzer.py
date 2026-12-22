@@ -18,9 +18,53 @@ def detect_user_correction(text: str) -> bool:
     return any(p.search(text) for p in CORRECTION_PATTERNS)
 
 
-def _extract_step_fields(record: Dict[str, Any], idx: int) -> Dict[str, Any]:
+def _unwrap_json_str(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        s = value.strip()
+        if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+            try:
+                decoded = json.loads(s)
+                if isinstance(decoded, str):
+                    return decoded
+            except json.JSONDecodeError:
+                pass
+        return value
+    return str(value)
+
+
+def _parse_exit_code(value: Any) -> Optional[int]:
+    if value is None or value == "":
+        return None
+    try:
+        return int(str(value).strip())
+    except ValueError:
+        return None
+
+
+def _strip_step_timestamps(text: str) -> str:
+    lines = text.splitlines()
+    while lines and (lines[0].startswith("Created At:") or lines[0].startswith("Completed At:")):
+        lines.pop(0)
+    return "\n".join(lines).strip() or text.strip()
+
+
+def _extract_step_fields(
+    record: Dict[str, Any],
+    idx: int,
+    pending_calls: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     step_type = str(record.get("type") or record.get("stepType") or "").upper()
     status = str(record.get("status") or "").upper()
+
+    if step_type == "PLANNER_RESPONSE" and pending_calls is not None:
+        raw_calls = record.get("tool_calls")
+        if isinstance(raw_calls, list):
+            pending_calls[:] = [c for c in raw_calls if isinstance(c, dict)]
+        else:
+            pending_calls.clear()
+
     tool_name = str(
         record.get("tool")
         or record.get("toolName")
@@ -29,20 +73,42 @@ def _extract_step_fields(record: Dict[str, Any], idx: int) -> Dict[str, Any]:
     args = record.get("args")
     if args is None and isinstance(record.get("toolCall"), dict):
         args = record["toolCall"].get("args")
+
+    if not tool_name and step_type == "GENERIC" and pending_calls:
+        matched_call = pending_calls.pop(0)
+        tool_name = str(matched_call.get("name") or "")
+        if args is None and isinstance(matched_call.get("args"), dict):
+            args = matched_call["args"]
+
     output = record.get("output")
     if output is None:
-        output = record.get("result") or record.get("text") or ""
+        output = record.get("result")
+    if output is None:
+        output = record.get("content")
+    if output is None:
+        output = record.get("text") or ""
+
+    exit_code = _parse_exit_code(record.get("exit_code"))
     error = str(record.get("error") or "")
-    if not error and status == "ERROR":
-        error = str(output)[:300]
+    is_error = status == "ERROR" or bool(error) or (exit_code is not None and exit_code != 0)
+    if not error and is_error:
+        error = _strip_step_timestamps(str(output))[:300]
+
+    raw_idx = record.get("step_index", record.get("index", idx))
+    try:
+        step_idx = int(raw_idx)
+    except (TypeError, ValueError):
+        step_idx = idx
 
     return {
-        "index": int(record.get("index", idx)),
+        "index": step_idx,
         "type": step_type,
         "status": status,
         "tool": tool_name,
         "args": args if isinstance(args, dict) else {},
         "output": str(output),
+        "exit_code": exit_code,
+        "is_error": is_error,
         "error": error,
     }
 
@@ -51,6 +117,7 @@ def _iter_transcript_steps(transcript_path: Path) -> List[Dict[str, Any]]:
     if not transcript_path.exists():
         return []
     steps: List[Dict[str, Any]] = []
+    pending_calls: List[Dict[str, Any]] = []
     try:
         with transcript_path.open("r", encoding="utf-8", errors="replace") as fh:
             for idx, line in enumerate(fh):
@@ -62,14 +129,19 @@ def _iter_transcript_steps(transcript_path: Path) -> List[Dict[str, Any]]:
                 except json.JSONDecodeError:
                     continue
                 if isinstance(raw, dict):
-                    steps.append(_extract_step_fields(raw, idx))
+                    steps.append(_extract_step_fields(raw, idx, pending_calls))
     except OSError:
         return []
     return steps
 
 
 def normalize_command(args: Dict[str, Any]) -> str:
-    cmd = str(args.get("CommandLine") or args.get("command") or args.get("cmd") or "").strip()
+    raw_cmd = args.get("CommandLine")
+    if raw_cmd is None:
+        raw_cmd = args.get("command")
+    if raw_cmd is None:
+        raw_cmd = args.get("cmd")
+    cmd = _unwrap_json_str(raw_cmd).strip()
     return " ".join(cmd.split())
 
 
@@ -100,7 +172,7 @@ def analyze_transcript(transcript_path: Optional[str], max_slice_chars: int = 38
         if step["tool"]:
             tool_calls += 1
             tool_return_bytes += len(step["output"].encode("utf-8"))
-            is_err = step["status"] == "ERROR" or bool(step["error"])
+            is_err = bool(step["is_error"])
             if is_err:
                 tool_errors += 1
                 error_indices.append(pos)
@@ -147,7 +219,7 @@ def analyze_transcript(transcript_path: Optional[str], max_slice_chars: int = 38
 def count_recent_consecutive_command_failures(
     transcript_path: Optional[str],
     target_command: str,
-    tail_bytes: int = 32768,
+    tail_bytes: int = 65536,
 ) -> int:
     """O(1) tail reader for PreToolUse circuit breaker without PostToolUse overhead."""
     if not transcript_path or not target_command:
@@ -168,6 +240,7 @@ def count_recent_consecutive_command_failures(
         return 0
 
     cmd_steps: List[Dict[str, Any]] = []
+    pending_calls: List[Dict[str, Any]] = []
     for idx, line in enumerate(chunk.splitlines()):
         line = line.strip()
         if not line:
@@ -178,13 +251,13 @@ def count_recent_consecutive_command_failures(
             continue
         if not isinstance(raw, dict):
             continue
-        st = _extract_step_fields(raw, idx)
+        st = _extract_step_fields(raw, idx, pending_calls)
         if st["tool"] == "run_command":
             cmd_steps.append(st)
 
     consecutive = 0
     for st in reversed(cmd_steps):
-        is_err = st["status"] == "ERROR" or bool(st["error"])
+        is_err = bool(st["is_error"])
         cmd = normalize_command(st["args"])
         if is_err and cmd == norm_target:
             consecutive += 1

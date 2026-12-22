@@ -184,6 +184,119 @@ class RetrievalAndHooksTests(unittest.TestCase):
         exp1 = load_store()["items"][0]
         self.assertEqual(exp1["stats"]["regressions"], 1)
 
+    def test_real_agy_cli_transcript_format_parsing_and_circuit_breaker(self) -> None:
+        from scripts.transcript_analyzer import analyze_transcript
+
+        transcript = Path(self._tmp.name) / "real_transcript.jsonl"
+        lines = [
+            {"step_index": "0", "type": "USER_INPUT", "status": "DONE", "content": "run tests"},
+            {
+                "step_index": "1",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [
+                    {"name": "read_file", "args": {"Path": '"/tmp/foo.swift"'}},
+                    {"name": "run_command", "args": {"CommandLine": '"swift test"'}},
+                ],
+            },
+            {
+                "step_index": "2",
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Created At: 2026-12-23T04:00:00+08:00\nCompleted At: 2026-12-23T04:00:01+08:00\nShowing lines 1-5 of 5\nimport Foundation",
+            },
+            {
+                "step_index": "3",
+                "type": "GENERIC",
+                "status": "DONE",
+                "exit_code": 2,
+                "content": "Created At: 2026-12-23T04:00:01+08:00\nCompleted At: 2026-12-23T04:00:02+08:00\nCommand exited with code 2.\nOperation not permitted",
+            },
+            {
+                "step_index": "4",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": '"swift test"'}}],
+            },
+            {
+                "step_index": "5",
+                "type": "GENERIC",
+                "status": "DONE",
+                "exit_code": "2",
+                "content": "Created At: 2026-12-23T04:00:03+08:00\nCompleted At: 2026-12-23T04:00:04+08:00\nCommand exited with code 2.\nOperation not permitted",
+            },
+            {
+                "step_index": "6",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": '"swift test"'}}],
+            },
+            {
+                "step_index": "7",
+                "type": "GENERIC",
+                "status": "DONE",
+                "exit_code": 1,
+                "content": "Created At: 2026-12-23T04:00:05+08:00\nCompleted At: 2026-12-23T04:00:06+08:00\nCommand exited with code 1.\nBuild failed",
+            },
+        ]
+        transcript.write_text("\n".join(json.dumps(l) for l in lines) + "\n", encoding="utf-8")
+
+        metrics = analyze_transcript(str(transcript))
+        self.assertEqual(metrics["tool_calls"], 4)
+        self.assertEqual(metrics["tool_errors"], 3)
+        self.assertGreater(metrics["tool_return_bytes"], 0)
+        self.assertEqual(metrics["error_tools"], ["run_command"])
+        self.assertTrue(any("Operation not permitted" in s["error"] for s in metrics["error_slices"]))
+
+        cb = handle_pre_tool_use(
+            {
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "swift test"}},
+                "transcriptPath": str(transcript),
+            }
+        )
+        self.assertEqual(cb["decision"], "ask")
+        self.assertIn("已连续失败 3 次", cb["reason"])
+
+        # Appending a successful run_command resets consecutive failure streak.
+        lines.extend(
+            [
+                {
+                    "step_index": "8",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": '"swift test"'}}],
+                },
+                {
+                    "step_index": "9",
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "exit_code": 0,
+                    "content": "Command exited with code 0.\nAll tests passed",
+                },
+            ]
+        )
+        transcript.write_text("\n".join(json.dumps(l) for l in lines) + "\n", encoding="utf-8")
+        cb_reset = handle_pre_tool_use(
+            {
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "swift test"}},
+                "transcriptPath": str(transcript),
+            }
+        )
+        self.assertEqual(cb_reset["decision"], "allow")
+
+        stop_out = handle_stop(
+            {
+                "conversationId": "conv-real",
+                "cwd": str(self.workspace),
+                "artifactDirectoryPath": str(self.artifact_dir),
+                "transcriptPath": str(transcript),
+                "terminationReason": "NO_TOOL_CALL",
+            }
+        )
+        self.assertEqual(stop_out, {"decision": "stop"})
+        slices = list(pending_slices_dir().glob("*conv-real*.json"))
+        self.assertEqual(len(slices), 1)
+
     def test_hook_scripts_subprocess_stdio(self) -> None:
         import subprocess
         import sys
