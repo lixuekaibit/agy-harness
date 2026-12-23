@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 from scripts.config import load_config
 from scripts.paths import proposals_dir, proposals_scripts_dir, toolbox_dir
 from scripts.security import scan_experience_text, scan_python_script
+from scripts.skills_opt import apply_skill_patch, validate_skill_patch
 from scripts.store import (
     apply_mutation,
     find_active_by_slot,
@@ -62,6 +63,49 @@ def create_proposal(
 ) -> Dict[str, Any]:
     cfg = load_config()
     op_upper = op.strip().upper()
+
+    if op_upper == "PATCH_SKILL":
+        skill_name = str(payload.get("skill_name", "")).strip()
+        file_updates = payload.get("file_updates")
+        if not skill_name or not isinstance(file_updates, dict) or not file_updates:
+            raise ValueError("PATCH_SKILL requires payload with 'skill_name' and non-empty 'file_updates' dict.")
+        validation = validate_skill_patch(skill_name, file_updates, cfg)
+        prop_id = _next_proposal_id()
+        proposal = {
+            "proposal_id": prop_id,
+            "created_at": now_iso(),
+            "status": "pending",
+            "op": "PATCH_SKILL",
+            "payload": {
+                "skill_name": skill_name,
+                "summary": str(payload.get("summary", "")).strip(),
+                "evidence": str(payload.get("evidence", "")).strip(),
+                "trigger_eval": payload.get("trigger_eval"),
+                "file_updates": file_updates,
+            },
+            "target_id": None,
+            "split_update": None,
+            "rationale": rationale,
+            "staged_script": "",
+            "script_filename": "",
+            "existing_slot_item": None,
+            "security": {
+                "passed": validation["passed"],
+                "risk_level": validation["risk_level"],
+                "hard_failures": validation["hard_failures"],
+                "advisories": validation["advisories"],
+                "text_scans": validation["text_scans"],
+                "script_scans": validation["script_scans"],
+                "self_tests": validation["self_tests"],
+                "plugin_validation": validation["plugin_validation"],
+            },
+            "diffs": validation["diffs"],
+            "preview": validation["preview"],
+            "requires_manual_approval": True,
+        }
+        _proposal_path(prop_id).write_text(json.dumps(proposal, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return {"proposal": proposal, "auto_applied": False}
+
     validate_experience_fields(payload, cfg)
 
     text_scan = scan_experience_text(payload)
@@ -149,7 +193,15 @@ def apply_proposal(proposal_id: str, *, force: bool = False) -> Dict[str, Any]:
     payload = dict(prop["payload"])
     sec = prop.get("security", {})
 
-    if op == "PROMOTE_SCRIPT":
+    if op == "PATCH_SKILL":
+        if not sec.get("passed") and not force:
+            raise ValueError(f"PATCH_SKILL failed safety/validation gates: {sec.get('hard_failures')}")
+        mut_result = apply_skill_patch(
+            str(payload["skill_name"]),
+            dict(payload["file_updates"]),
+            reason=proposal_id,
+        )
+    elif op == "PROMOTE_SCRIPT":
         script_scan = sec.get("script_scan") or {}
         if not script_scan.get("passed") and not force:
             raise ValueError(f"Script failed AST security scan: {script_scan.get('findings')}")

@@ -236,3 +236,114 @@ def scan_experience_text(item: Dict[str, Any]) -> Dict[str, Any]:
         "requires_manual_approval": high_count > 0 or item.get("category") in {"guardrail", "script_pointer"},
         "findings": findings,
     }
+
+
+def scan_raw_text(text: str) -> Dict[str, Any]:
+    """Scan raw markdown/skill text for prompt poisoning or sensitive path directives."""
+    findings: List[Dict[str, str]] = []
+    for pat in POISONING_TEXT_PATTERNS:
+        if pat.search(text):
+            findings.append(
+                {
+                    "severity": "high",
+                    "code": "POTENTIAL_POISONING_OR_PRIVILEGE",
+                    "detail": f"Matched sensitive directive pattern: {pat.pattern}",
+                }
+            )
+    for pat in SENSITIVE_PATH_PATTERNS:
+        if pat.search(text):
+            findings.append(
+                {
+                    "severity": "high",
+                    "code": "SENSITIVE_PATH_IN_TEXT",
+                    "detail": f"Matched sensitive path pattern: {pat.pattern}",
+                }
+            )
+    high_count = sum(1 for f in findings if f["severity"] == "high")
+    return {
+        "passed": high_count == 0,
+        "risk_level": "high" if high_count > 0 else "low",
+        "requires_manual_approval": True,
+        "findings": findings,
+    }
+
+
+def scan_skill_script(source: str) -> Dict[str, Any]:
+    """AST security scan for skill helper scripts.
+
+    Hard-blocks syntax errors, dynamic code execution, shell=True, os.system/popen,
+    and sensitive path access. Flags network/third-party imports as medium for
+    mandatory manual review (e.g. remote GPU workers using torch/urllib).
+    """
+    findings: List[Dict[str, str]] = []
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as exc:
+        return {
+            "passed": False,
+            "risk_level": "high",
+            "findings": [{"severity": "high", "code": "SYNTAX_ERROR", "detail": str(exc)}],
+        }
+
+    stdlib = _stdlib_names()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root_mod = alias.name.split(".")[0]
+                if root_mod in FORBIDDEN_NETWORK_OR_NATIVE_MODULES:
+                    findings.append(
+                        {
+                            "severity": "medium",
+                            "code": "NETWORK_OR_NATIVE_IMPORT",
+                            "detail": f"Skill script imports network/native module (manual review required): {root_mod}",
+                        }
+                    )
+                elif root_mod not in stdlib and root_mod != "scripts":
+                    findings.append(
+                        {
+                            "severity": "medium",
+                            "code": "THIRD_PARTY_IMPORT",
+                            "detail": f"Skill script imports third-party module (manual review required): {root_mod}",
+                        }
+                    )
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0 and node.module:
+                root_mod = node.module.split(".")[0]
+                if root_mod in FORBIDDEN_NETWORK_OR_NATIVE_MODULES:
+                    findings.append(
+                        {
+                            "severity": "medium",
+                            "code": "NETWORK_OR_NATIVE_IMPORT",
+                            "detail": f"Skill script imports network/native module (manual review required): {root_mod}",
+                        }
+                    )
+                elif root_mod not in stdlib and root_mod != "scripts":
+                    findings.append(
+                        {
+                            "severity": "medium",
+                            "code": "THIRD_PARTY_IMPORT",
+                            "detail": f"Skill script imports third-party module (manual review required): {root_mod}",
+                        }
+                    )
+        elif isinstance(node, ast.Call):
+            _check_call(node, findings)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            for pat in SENSITIVE_PATH_PATTERNS:
+                if pat.search(node.value):
+                    findings.append(
+                        {
+                            "severity": "high",
+                            "code": "SENSITIVE_PATH",
+                            "detail": f"Matched sensitive path pattern: {pat.pattern}",
+                        }
+                    )
+                    break
+
+    high_count = sum(1 for f in findings if f["severity"] == "high")
+    med_count = sum(1 for f in findings if f["severity"] == "medium")
+    risk_level = "high" if high_count > 0 else ("medium" if med_count > 0 else "low")
+    return {
+        "passed": high_count == 0,
+        "risk_level": risk_level,
+        "findings": findings,
+    }

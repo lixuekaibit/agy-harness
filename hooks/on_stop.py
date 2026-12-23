@@ -17,6 +17,7 @@ from scripts.paths import (
     runtime_state_path,
     telemetry_jsonl_path,
 )
+from scripts.skills_opt import list_plugin_skill_names, record_skill_run
 from scripts.store import load_store, now_iso, record_injection_outcomes
 from scripts.transcript_analyzer import analyze_transcript
 
@@ -100,6 +101,7 @@ def _load_state(state_file: Path) -> Dict[str, Any]:
             "user_corrections": [],
             "last_analyzed_step_index": -1,
             "last_correction_count": 0,
+            "counted_skills": [],
         }
     try:
         raw = json.loads(state_file.read_text(encoding="utf-8"))
@@ -109,6 +111,7 @@ def _load_state(state_file: Path) -> Dict[str, Any]:
             raw.setdefault("user_corrections", [])
             raw.setdefault("last_analyzed_step_index", -1)
             raw.setdefault("last_correction_count", 0)
+            raw.setdefault("counted_skills", [])
             return raw
     except (OSError, json.JSONDecodeError):
         pass
@@ -118,6 +121,7 @@ def _load_state(state_file: Path) -> Dict[str, Any]:
         "user_corrections": [],
         "last_analyzed_step_index": -1,
         "last_correction_count": 0,
+        "counted_skills": [],
     }
 
 
@@ -203,10 +207,12 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
     user_corrections: List[str] = list(state.get("user_corrections", []))
     last_analyzed = int(state.get("last_analyzed_step_index", -1))
     last_corr_count = int(state.get("last_correction_count", 0))
+    counted_skills: Set[str] = set(state.get("counted_skills", []))
 
     metrics = analyze_transcript(
         str(transcript_path) if transcript_path else None,
         min_step_index=last_analyzed,
+        known_skills=list_plugin_skill_names(),
     )
     new_errors = int(metrics.get("new_tool_errors", 0))
     new_error_events: List[Dict[str, Any]] = list(metrics.get("new_error_events", []))
@@ -214,6 +220,16 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     regressions = _detect_regressions(injected_ids, new_error_events, injected_at_step)
     outcome = record_injection_outcomes(injected_ids, had_matching_regression=regressions)
+
+    newly_counted_skills = record_skill_run(
+        metrics.get("active_skill_steps", {}),
+        new_error_events,
+        had_new_correction=new_corrections,
+        turns=int(metrics["turns"]),
+        tool_return_bytes=int(metrics["tool_return_bytes"]),
+        already_counted=counted_skills,
+    )
+    counted_skills.update(newly_counted_skills)
 
     anomaly = (new_errors >= 2) or (new_errors >= 1 and metrics["tool_errors"] >= 2) or new_corrections
     record = {
@@ -225,8 +241,11 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
         "tool_calls": metrics["tool_calls"],
         "tool_errors": metrics["tool_errors"],
         "new_tool_errors": new_errors,
+        "new_deterministic_errors": int(metrics.get("new_deterministic_errors", 0)),
+        "new_transient_errors": int(metrics.get("new_transient_errors", 0)),
         "tool_return_bytes": metrics["tool_return_bytes"],
         "user_corrections": len(user_corrections),
+        "active_skills": list(metrics.get("active_skills", [])),
         "injected_exp_ids": injected_ids,
         "demoted_exp_ids": outcome.get("demoted", []),
         "anomaly": anomaly,
@@ -238,6 +257,7 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     state["last_analyzed_step_index"] = int(metrics.get("last_step_index", last_analyzed))
     state["last_correction_count"] = len(user_corrections)
+    state["counted_skills"] = sorted(counted_skills)
     _save_state(state_file, state)
 
     if anomaly:
@@ -248,6 +268,7 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
             "conversation_id": conv_id,
             "repo": ctx.get("repo_name", ""),
             "languages": ctx.get("languages", []),
+            "active_skills": list(metrics.get("active_skills", [])),
             "user_corrections": user_corrections,
             "error_tools": metrics["error_tools"],
             "error_slices": metrics["error_slices"],

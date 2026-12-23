@@ -73,6 +73,20 @@ def telemetry_jsonl_path() -> Path:
     return data_dir() / "telemetry.jsonl"
 
 
+def skill_stats_path() -> Path:
+    return data_dir() / "skill_stats.json"
+
+
+def skill_snapshots_dir() -> Path:
+    p = data_dir() / "skill_snapshots"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def skills_dir() -> Path:
+    return plugin_root() / "skills"
+
+
 def proposals_dir() -> Path:
     p = data_dir() / "proposals"
     p.mkdir(parents=True, exist_ok=True)

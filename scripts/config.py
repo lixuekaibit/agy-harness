@@ -42,6 +42,16 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "compact_max_lines": 60,
         "compact_max_chars": 2500,
     },
+    "skills": {
+        "description_advisory_chars": 240,
+        "body_advisory_lines": 250,
+        "total_index_advisory_chars": 2000,
+        "min_samples_for_rate": 3,
+        "error_rate_advisory": 0.30,
+        "consecutive_anomalies_advisory": 2,
+        "preview_max_lines": 60,
+        "preview_max_chars": 2500,
+    },
 }
 
 

@@ -26,6 +26,7 @@ from scripts.proposals import (
     get_proposal,
     list_proposals,
 )
+from scripts.skills_opt import inspect_plugin_skills, rollback_skill_snapshot
 from scripts.store import (
     SCOPE_PRECEDENCE,
     load_store,
@@ -214,6 +215,8 @@ def compute_health_report() -> Dict[str, Any]:
             except json.JSONDecodeError:
                 continue
 
+    skill_health = inspect_plugin_skills(run_self_tests=True)
+
     return {
         "active_experiences": len(active),
         "total_experiences": len(items),
@@ -224,6 +227,27 @@ def compute_health_report() -> Dict[str, Any]:
         "broken_scripts": broken_scripts,
         "pending_proposals": len(list_proposals("pending")),
         "cross_repo_promotion_candidates": detect_cross_repo_candidates(),
+        "skill_health": {
+            "skill_count": skill_health["skill_count"],
+            "total_index_chars": skill_health["total_index_chars"],
+            "index_budget_advisory": skill_health["index_budget_advisory"],
+            "optimization_candidates": skill_health["optimization_candidates"],
+            "broken_skill_scripts": skill_health["broken_skill_scripts"],
+            "skills": [
+                {
+                    "name": s["name"],
+                    "description_chars": s["description_chars"],
+                    "body_lines": s["body_lines"],
+                    "invocations": s["invocations"],
+                    "deterministic_error_runs": s["deterministic_error_runs"],
+                    "transient_error_runs": s["transient_error_runs"],
+                    "consecutive_anomalies": s["consecutive_anomalies"],
+                    "advisories": s["advisories"],
+                    "needs_optimization": s["needs_optimization"],
+                }
+                for s in skill_health["skills"]
+            ],
+        },
         "telemetry": {
             "sessions": sessions,
             "avg_turns": round(total_turns / sessions, 2) if sessions else 0.0,
@@ -298,6 +322,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_pl.add_argument("--status", default="pending")
     p_ps = prop_sub.add_parser("show")
     p_ps.add_argument("proposal_id")
+    p_pp = prop_sub.add_parser("preview")
+    p_pp.add_argument("proposal_id")
     p_pa = prop_sub.add_parser("apply")
     p_pa.add_argument("proposal_id")
     p_pa.add_argument("--force", action="store_true")
@@ -306,8 +332,13 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     sub.add_parser("health", help="Show store health and telemetry summary")
 
-    p_rb = sub.add_parser("rollback", help="Rollback experience.json to latest or named snapshot")
+    p_sk = sub.add_parser("skills", help="Inspect plugin skills health, telemetry, and script self-tests")
+    p_sk.add_argument("--no-test", action="store_true", help="Skip running skill script --self-test")
+    p_sk.add_argument("--json", action="store_true", dest="as_json")
+
+    p_rb = sub.add_parser("rollback", help="Rollback experience.json or a PATCH_SKILL snapshot")
     p_rb.add_argument("snapshot_id", nargs="?")
+    p_rb.add_argument("--skill", action="store_true", help="Rollback latest or named skill directory snapshot")
 
     p_sl = sub.add_parser("slice", help="Extract compact error slice from transcript or latest pending slice")
     p_sl.add_argument("transcript_path", nargs="?")
@@ -360,6 +391,23 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(json.dumps(list_proposals(ns.status), ensure_ascii=False, indent=2))
             elif ns.prop_cmd == "show":
                 print(json.dumps(get_proposal(ns.proposal_id), ensure_ascii=False, indent=2))
+            elif ns.prop_cmd == "preview":
+                prop = get_proposal(ns.proposal_id)
+                compact = {
+                    "proposal_id": prop.get("proposal_id"),
+                    "op": prop.get("op"),
+                    "status": prop.get("status"),
+                    "rationale": prop.get("rationale"),
+                    "security": prop.get("security"),
+                    "preview": prop.get("preview", ""),
+                }
+                if prop.get("op") != "PATCH_SKILL":
+                    compact["payload"] = prop.get("payload")
+                else:
+                    compact["skill_name"] = prop.get("payload", {}).get("skill_name")
+                    compact["summary"] = prop.get("payload", {}).get("summary")
+                    compact["updated_files"] = sorted(prop.get("payload", {}).get("file_updates", {}).keys())
+                print(json.dumps(compact, ensure_ascii=False, indent=2))
             elif ns.prop_cmd == "apply":
                 print(json.dumps(apply_proposal(ns.proposal_id, force=ns.force), ensure_ascii=False, indent=2))
             elif ns.prop_cmd == "drop":
@@ -370,8 +418,29 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(json.dumps(compute_health_report(), ensure_ascii=False, indent=2))
             return 0
 
+        if ns.cmd == "skills":
+            report = inspect_plugin_skills(run_self_tests=not ns.no_test)
+            if ns.as_json:
+                print(json.dumps(report, ensure_ascii=False, indent=2))
+            else:
+                print(
+                    f"Skills: {report['skill_count']} | Total index chars: {report['total_index_chars']}"
+                    + (f" | {report['index_budget_advisory']}" if report["index_budget_advisory"] else "")
+                )
+                for s in report["skills"]:
+                    flag = " [NEEDS_OPT]" if s["needs_optimization"] else ""
+                    adv = f" | advisories={len(s['advisories'])}" if s["advisories"] else ""
+                    print(
+                        f"  {s['name']}{flag} | desc={s['description_chars']}ch | body={s['body_lines']}L | "
+                        f"runs={s['invocations']} | det_err={s['deterministic_error_runs']} | trans_err={s['transient_error_runs']}{adv}"
+                    )
+            return 0
+
         if ns.cmd == "rollback":
-            print(json.dumps(rollback(ns.snapshot_id), ensure_ascii=False, indent=2))
+            if ns.skill:
+                print(json.dumps(rollback_skill_snapshot(ns.snapshot_id), ensure_ascii=False, indent=2))
+            else:
+                print(json.dumps(rollback(ns.snapshot_id), ensure_ascii=False, indent=2))
             return 0
 
         if ns.cmd == "slice":

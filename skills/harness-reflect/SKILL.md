@@ -37,9 +37,17 @@ conversation logs into context.
    - `PROMOTE_SCRIPT`: when a deterministic multi-step flow or noisy log command
      recurs, write a stdlib-only Python script supporting `--mode compact|full`
      and `--self-test`.
+   - `PATCH_SKILL`: when a slice carries `active_skills` and a deterministic
+     error stems from that skill's steps or scripts (not external transient
+     503/timeout failures), stage a targeted `PATCH_SKILL` update instead of
+     crowding `experience.json`. Never truncate useful skill content; keep
+     length alerts advisory. If changing a skill's `description`, include 3
+     positive and 3 negative `trigger_eval` examples.
 5. Stage proposals via `scripts/proposals.py` (`create_proposal`), which runs
-   length validation, AST security scanning, and `--self-test` automatically.
+   validation, text/AST security scanning, `--self-test`, and strict plugin
+   rehearsal automatically.
 6. Present a concise numbered approval card showing operation type, scope and
-   slot key, old vs. new rule (or script summary + AST result), and ask the user
-   which items to approve or drop. Do not apply proposals requiring manual
-   approval before the user confirms.
+   slot key (or skill name and compact diff preview via
+   `exp_cli.py proposals preview <PROP-ID>`), old vs. new rule, and security
+   scan status. Ask the user which items to approve or drop; never apply
+   proposals requiring manual approval before confirmation.

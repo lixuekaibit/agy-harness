@@ -11,6 +11,73 @@ CORRECTION_PATTERNS: List[re.Pattern[str]] = [
     re.compile(r"\b(don't|do not|stop using|instead use|wrong|revert that)\b", re.IGNORECASE),
 ]
 
+TRANSIENT_ERROR_PATTERNS: List[re.Pattern[str]] = [
+    re.compile(r"\b(502|503|504|429)\b", re.IGNORECASE),
+    re.compile(
+        r"service\s+unavailable|too\s+many\s+requests|gateway\s+timeout|bad\s+gateway|"
+        r"temporarily\s+unavailable|rate\s+limit|readtimeout|timed\s+out|"
+        r"connection\s+(reset|refused|aborted)|temporary\s+failure\s+in\s+name\s+resolution",
+        re.IGNORECASE,
+    ),
+]
+
+_SKILL_FILE_RE = re.compile(r"/skills/([a-z0-9][a-z0-9_-]{0,63})/SKILL\.md\b", re.IGNORECASE)
+_SKILL_SCRIPT_RE = re.compile(r"/skills/([a-z0-9][a-z0-9_-]{0,63})/scripts/", re.IGNORECASE)
+_SKILL_SLASH_RE = re.compile(r"(?:^|\s)/(?:[a-z0-9_-]+:)?([a-z0-9][a-z0-9_-]{1,63})\b")
+
+
+def classify_error_kind(error_text: str, cmd: str = "") -> str:
+    """Classify an error as external transient vs deterministic defect."""
+    blob = f"{error_text} {cmd}".strip()
+    if any(p.search(blob) for p in TRANSIENT_ERROR_PATTERNS):
+        return "transient"
+    return "deterministic"
+
+
+def extract_active_skills(
+    steps: List[Dict[str, Any]],
+    known_skills: Optional[set[str]] = None,
+) -> Dict[str, int]:
+    """Return {skill_name: first_step_index} for skills activated in transcript steps."""
+    found: Dict[str, int] = {}
+
+    def _mark(name: str, step_idx: int) -> None:
+        key = name.strip().lower()
+        if not key:
+            return
+        if key not in found or step_idx < found[key]:
+            found[key] = step_idx
+
+    for step in steps:
+        idx = int(step.get("index", 0))
+        tool = str(step.get("tool", ""))
+        args = step.get("args") if isinstance(step.get("args"), dict) else {}
+
+        if tool == "read_file":
+            path_val = _unwrap_json_str(args.get("Path") or args.get("path") or "")
+            m = _SKILL_FILE_RE.search(path_val.replace("\\", "/"))
+            if m:
+                _mark(m.group(1), idx)
+
+        if tool == "run_command":
+            cmd_val = normalize_command(args).replace("\\", "/")
+            for m in _SKILL_SCRIPT_RE.finditer(cmd_val):
+                _mark(m.group(1), idx)
+            for m in _SKILL_FILE_RE.finditer(cmd_val):
+                _mark(m.group(1), idx)
+
+        if step.get("type") == "USER_INPUT":
+            out_text = str(step.get("output", ""))
+            for m in _SKILL_FILE_RE.finditer(out_text.replace("\\", "/")):
+                _mark(m.group(1), idx)
+            if known_skills:
+                for m in _SKILL_SLASH_RE.finditer(out_text):
+                    cand = m.group(1).lower()
+                    if cand in known_skills:
+                        _mark(cand, idx)
+
+    return found
+
 
 def detect_user_correction(text: str) -> bool:
     if not text or len(text) > 1200:
@@ -159,6 +226,7 @@ def analyze_transcript(
     transcript_path: Optional[str],
     max_slice_chars: int = 3800,
     min_step_index: int = -1,
+    known_skills: Optional[set[str]] = None,
 ) -> Dict[str, Any]:
     if not transcript_path:
         return {
@@ -166,19 +234,26 @@ def analyze_transcript(
             "tool_calls": 0,
             "tool_errors": 0,
             "new_tool_errors": 0,
+            "new_deterministic_errors": 0,
+            "new_transient_errors": 0,
             "last_step_index": min_step_index,
             "tool_return_bytes": 0,
             "error_tools": [],
             "error_slices": [],
             "error_text_blob": "",
             "new_error_events": [],
+            "active_skills": [],
+            "active_skill_steps": {},
         }
 
     steps = _iter_transcript_steps(Path(transcript_path).expanduser())
+    active_skill_steps = extract_active_skills(steps, known_skills=known_skills)
     turns = 0
     tool_calls = 0
     tool_errors = 0
     new_tool_errors = 0
+    new_deterministic_errors = 0
+    new_transient_errors = 0
     last_step_index = min_step_index
     tool_return_bytes = 0
     error_indices: List[int] = []
@@ -204,6 +279,11 @@ def analyze_transcript(
                 error_blobs.append(f"{cmd_norm} {step['error']}".strip())
                 if step["index"] > min_step_index:
                     new_tool_errors += 1
+                    err_kind = classify_error_kind(step["error"], cmd_norm)
+                    if err_kind == "transient":
+                        new_transient_errors += 1
+                    else:
+                        new_deterministic_errors += 1
                     new_error_indices.append(pos)
                     new_error_events.append(
                         {
@@ -211,6 +291,7 @@ def analyze_transcript(
                             "tool": step["tool"],
                             "cmd": cmd_norm,
                             "error": step["error"],
+                            "error_kind": err_kind,
                         }
                     )
 
@@ -246,12 +327,16 @@ def analyze_transcript(
         "tool_calls": tool_calls,
         "tool_errors": tool_errors,
         "new_tool_errors": new_tool_errors,
+        "new_deterministic_errors": new_deterministic_errors,
+        "new_transient_errors": new_transient_errors,
         "last_step_index": last_step_index,
         "tool_return_bytes": tool_return_bytes,
         "error_tools": sorted(set(error_tools)),
         "error_slices": slices,
         "error_text_blob": "\n".join(error_blobs),
         "new_error_events": new_error_events,
+        "active_skills": sorted(active_skill_steps.keys()),
+        "active_skill_steps": active_skill_steps,
     }
 
 
