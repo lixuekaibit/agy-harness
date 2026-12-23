@@ -43,11 +43,21 @@ def _parse_exit_code(value: Any) -> Optional[int]:
         return None
 
 
+_SANDBOX_HINT_RE = re.compile(
+    r"There were sandbox errors that may or may not be related to the failure\."
+    r"[^\n]*BypassSandbox[^\n]*",
+    re.IGNORECASE,
+)
+
+
 def _strip_step_timestamps(text: str) -> str:
     lines = text.splitlines()
     while lines and (lines[0].startswith("Created At:") or lines[0].startswith("Completed At:")):
         lines.pop(0)
-    return "\n".join(lines).strip() or text.strip()
+    cleaned = "\n".join(lines).strip() or text.strip()
+    cleaned = _SANDBOX_HINT_RE.sub("[sandbox]", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n", cleaned)
+    return cleaned.strip()
 
 
 def _extract_step_fields(
@@ -145,28 +155,41 @@ def normalize_command(args: Dict[str, Any]) -> str:
     return " ".join(cmd.split())
 
 
-def analyze_transcript(transcript_path: Optional[str], max_slice_chars: int = 3800) -> Dict[str, Any]:
+def analyze_transcript(
+    transcript_path: Optional[str],
+    max_slice_chars: int = 3800,
+    min_step_index: int = -1,
+) -> Dict[str, Any]:
     if not transcript_path:
         return {
             "turns": 0,
             "tool_calls": 0,
             "tool_errors": 0,
+            "new_tool_errors": 0,
+            "last_step_index": min_step_index,
             "tool_return_bytes": 0,
             "error_tools": [],
             "error_slices": [],
             "error_text_blob": "",
+            "new_error_events": [],
         }
 
     steps = _iter_transcript_steps(Path(transcript_path).expanduser())
     turns = 0
     tool_calls = 0
     tool_errors = 0
+    new_tool_errors = 0
+    last_step_index = min_step_index
     tool_return_bytes = 0
     error_indices: List[int] = []
+    new_error_indices: List[int] = []
     error_tools: List[str] = []
     error_blobs: List[str] = []
+    new_error_events: List[Dict[str, Any]] = []
 
     for pos, step in enumerate(steps):
+        if step["index"] > last_step_index:
+            last_step_index = step["index"]
         if step["type"] in {"USER_INPUT", "PLANNER_RESPONSE"}:
             turns += 1
         if step["tool"]:
@@ -177,11 +200,24 @@ def analyze_transcript(transcript_path: Optional[str], max_slice_chars: int = 38
                 tool_errors += 1
                 error_indices.append(pos)
                 error_tools.append(step["tool"])
-                error_blobs.append(f"{step['tool']} {normalize_command(step['args'])} {step['error']}")
+                cmd_norm = normalize_command(step["args"])
+                error_blobs.append(f"{cmd_norm} {step['error']}".strip())
+                if step["index"] > min_step_index:
+                    new_tool_errors += 1
+                    new_error_indices.append(pos)
+                    new_error_events.append(
+                        {
+                            "index": step["index"],
+                            "tool": step["tool"],
+                            "cmd": cmd_norm,
+                            "error": step["error"],
+                        }
+                    )
 
     # Build compact slices around errors only (step - 1 .. step + 1), bounded by max_slice_chars.
+    target_err_indices = new_error_indices if new_error_indices else error_indices
     included: set[int] = set()
-    for err_pos in error_indices[-6:]:
+    for err_pos in target_err_indices[-6:]:
         for neighbor in (err_pos - 1, err_pos, err_pos + 1):
             if 0 <= neighbor < len(steps):
                 included.add(neighbor)
@@ -197,7 +233,7 @@ def analyze_transcript(transcript_path: Optional[str], max_slice_chars: int = 38
             "status": st["status"],
             "cmd": normalize_command(st["args"])[:200],
             "error": st["error"][:280],
-            "output_head": st["output"][:240],
+            "output_head": _strip_step_timestamps(st["output"])[:240],
         }
         encoded_len = len(json.dumps(compact_entry, ensure_ascii=False))
         if used + encoded_len > max_slice_chars:
@@ -209,10 +245,13 @@ def analyze_transcript(transcript_path: Optional[str], max_slice_chars: int = 38
         "turns": turns,
         "tool_calls": tool_calls,
         "tool_errors": tool_errors,
+        "new_tool_errors": new_tool_errors,
+        "last_step_index": last_step_index,
         "tool_return_bytes": tool_return_bytes,
         "error_tools": sorted(set(error_tools)),
         "error_slices": slices,
         "error_text_blob": "\n".join(error_blobs),
+        "new_error_events": new_error_events,
     }
 
 

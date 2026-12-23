@@ -10,8 +10,15 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.paths import runtime_state_path
+from scripts.paths import pending_slices_dir, runtime_state_path
 from scripts.retrieve import retrieve_for_session_start
+
+
+def _count_pending_slices() -> int:
+    try:
+        return sum(1 for _ in pending_slices_dir().glob("*.json"))
+    except OSError:
+        return 0
 
 
 def _read_stdin_json() -> Dict[str, Any]:
@@ -47,6 +54,7 @@ def handle_session_start(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     res = retrieve_for_session_start(cwd)
     injected_ids = [item["id"] for item in res["items"]]
+    pending_count = _count_pending_slices()
     state_file = runtime_state_path(conv_id, artifact_dir or None)
     _save_state(
         state_file,
@@ -54,20 +62,43 @@ def handle_session_start(payload: Dict[str, Any]) -> Dict[str, Any]:
             "conversation_id": conv_id,
             "cwd": cwd,
             "injected_exp_ids": injected_ids,
+            "injected_at_step": {eid: 0 for eid in injected_ids},
             "injected_buckets": [],
             "user_corrections": [],
+            "last_analyzed_step_index": -1,
+            "last_correction_count": 0,
         },
     )
 
     if not res["items"]:
-        return {}
+        if pending_count <= 0:
+            return {}
+        return {
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": "",
+                        "metadata": {
+                            "user_markdown": (
+                                f"agy-harness 检测到 {pending_count} 条待反思异常切片，"
+                                "可运行 /agy-harness:harness-reflect 提炼经验"
+                            )
+                        },
+                    }
+                }
+            ]
+        }
+
+    user_md = res["user_markdown"]
+    if pending_count > 0:
+        user_md = f"{user_md} | 待反思切片: {pending_count} 条，可运行 /agy-harness:harness-reflect"
 
     return {
         "injectSteps": [
             {
                 "systemMessage": {
                     "systemMessage": res["text"],
-                    "metadata": {"user_markdown": res["user_markdown"]},
+                    "metadata": {"user_markdown": user_md},
                 }
             }
         ]

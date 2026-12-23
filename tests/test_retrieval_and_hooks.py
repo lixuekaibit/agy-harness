@@ -297,6 +297,176 @@ class RetrievalAndHooksTests(unittest.TestCase):
         slices = list(pending_slices_dir().glob("*conv-real*.json"))
         self.assertEqual(len(slices), 1)
 
+    def test_sandbox_boilerplate_compression_incremental_stop_and_no_false_demotion(self) -> None:
+        from scripts.transcript_analyzer import analyze_transcript
+
+        apply_mutation(
+            "ADD",
+            {
+                "scope": "repo:my-swift-app",
+                "slot_key": "tree_hierarchy",
+                "cue": "状态树展示",
+                "action": "用三级树展示当前对话和 working 对话",
+                "anti_pattern": "不要遗漏后台 working 对话",
+                "category": "invariant",
+            },
+        )
+        apply_mutation(
+            "ADD",
+            {
+                "scope": "tool:run_command",
+                "slot_key": "prefer_read_file",
+                "cue": "读取外部文件或遇到沙箱权限受限时",
+                "action": "优先使用 read_file 直接读取文件",
+                "anti_pattern": "不要用 run_command 里的 cat 或 ls 读取外部文件",
+                "category": "tool_guidance",
+            },
+        )
+
+        handle_session_start(
+            {
+                "conversationId": "conv-inc",
+                "cwd": str(self.workspace),
+                "artifactDirectoryPath": str(self.artifact_dir),
+            }
+        )
+
+        # Simulate pre-injection errors at steps 2 and 4 (unrelated git checkout & working dir sandbox errors).
+        transcript = Path(self._tmp.name) / "inc_transcript.jsonl"
+        boilerplate = (
+            "There were sandbox errors that may or may not be related to the failure. "
+            "If you think the failure is because of running in the sandbox, you can run the command "
+            "again with `BypassSandbox` set to true to request explicit user permission."
+        )
+        lines = [
+            {"step_index": "0", "type": "USER_INPUT", "status": "DONE", "content": "checkout branch"},
+            {
+                "step_index": "1",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": '"git checkout -b feat/x"'}}],
+            },
+            {
+                "step_index": "2",
+                "type": "GENERIC",
+                "status": "DONE",
+                "exit_code": 128,
+                "content": f"Created At: 2026-12-23T04:00:00+08:00\nCompleted At: 2026-12-23T04:00:01+08:00\nCommand exited with code 128.\n\n{boilerplate}\n\nCommand output:\nfatal: Unable to read current working directory: Operation not permitted",
+            },
+        ]
+        transcript.write_text("\n".join(json.dumps(l) for l in lines) + "\n", encoding="utf-8")
+
+        # Verify sandbox boilerplate is compressed so real Operation not permitted message survives truncation.
+        metrics = analyze_transcript(str(transcript))
+        self.assertEqual(metrics["tool_errors"], 1)
+        self.assertIn("[sandbox]", metrics["error_slices"][-1]["error"])
+        self.assertIn("Operation not permitted", metrics["error_slices"][-1]["error"])
+
+        # Inject EXP-002 at step 5 (AFTER step 2's error).
+        pi_out = handle_pre_invocation(
+            {
+                "conversationId": "conv-inc",
+                "cwd": str(self.workspace),
+                "artifactDirectoryPath": str(self.artifact_dir),
+                "invocationNum": 0,
+                "initialNumSteps": 5,
+                "lastUserInput": "读取外部文件时遇到沙箱权限受限怎么办",
+            }
+        )
+        self.assertIn("EXP-002", pi_out["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # Add an unrelated run_command failure at step 7 (open .app).
+        lines.extend(
+            [
+                {
+                    "step_index": "6",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": '"open /Applications/App.app"'}}],
+                },
+                {
+                    "step_index": "7",
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "exit_code": 1,
+                    "content": f"Command exited with code 1.\n\n{boilerplate}\n\nCommand output:\nLSOpenURLsWithRole failed",
+                },
+            ]
+        )
+        transcript.write_text("\n".join(json.dumps(l) for l in lines) + "\n", encoding="utf-8")
+
+        # First Stop: neither EXP-001 (working) nor EXP-002 (run_command) should be falsely regressed!
+        handle_stop(
+            {
+                "conversationId": "conv-inc",
+                "cwd": str(self.workspace),
+                "artifactDirectoryPath": str(self.artifact_dir),
+                "transcriptPath": str(transcript),
+                "terminationReason": "NO_TOOL_CALL",
+            }
+        )
+        items = {x["id"]: x for x in load_store()["items"]}
+        self.assertEqual(items["EXP-001"]["status"], "active")
+        self.assertEqual(items["EXP-001"]["stats"]["regressions"], 0)
+        self.assertEqual(items["EXP-002"]["status"], "active")
+        self.assertEqual(items["EXP-002"]["stats"]["regressions"], 0)
+        self.assertEqual(len(list(pending_slices_dir().glob("*conv-inc*.json"))), 1)
+
+        # Second Stop with NO new errors: must NOT write a duplicate slice or falsely regress.
+        handle_stop(
+            {
+                "conversationId": "conv-inc",
+                "cwd": str(self.workspace),
+                "artifactDirectoryPath": str(self.artifact_dir),
+                "transcriptPath": str(transcript),
+                "terminationReason": "NO_TOOL_CALL",
+            }
+        )
+        self.assertEqual(len(list(pending_slices_dir().glob("*conv-inc*.json"))), 1)
+
+        # Now violate EXP-002's actual anti-pattern (using `cat` via run_command) at step 9.
+        lines.extend(
+            [
+                {
+                    "step_index": "8",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": '"cat /Users/test/outside.txt"'}}],
+                },
+                {
+                    "step_index": "9",
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "exit_code": 1,
+                    "content": "Command exited with code 1.\ncat: /Users/test/outside.txt: Operation not permitted",
+                },
+            ]
+        )
+        transcript.write_text("\n".join(json.dumps(l) for l in lines) + "\n", encoding="utf-8")
+        handle_stop(
+            {
+                "conversationId": "conv-inc",
+                "cwd": str(self.workspace),
+                "artifactDirectoryPath": str(self.artifact_dir),
+                "transcriptPath": str(transcript),
+                "terminationReason": "NO_TOOL_CALL",
+            }
+        )
+        items = {x["id"]: x for x in load_store()["items"]}
+        self.assertEqual(items["EXP-002"]["stats"]["regressions"], 1)
+        self.assertEqual(items["EXP-001"]["stats"]["regressions"], 0)
+
+        # Next SessionStart should surface a zero-token chat-stream reminder for pending slices.
+        ss_rem = handle_session_start(
+            {
+                "conversationId": "conv-next",
+                "cwd": str(self.workspace),
+                "artifactDirectoryPath": str(self.artifact_dir),
+            }
+        )
+        self.assertIn("待反思切片", ss_rem["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"])
+        self.assertIn("/agy-harness:harness-reflect", ss_rem["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"])
+
     def test_hook_scripts_subprocess_stdio(self) -> None:
         import subprocess
         import sys

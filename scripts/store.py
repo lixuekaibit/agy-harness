@@ -518,6 +518,8 @@ def restore_experience(exp_id: str) -> Dict[str, Any]:
 
     item["status"] = "active"
     item["updated_at"] = now_iso()
+    stats = item.setdefault("stats", {})
+    stats["consecutive_regressions"] = 0
     sig = normalize_signature(item["scope"], item["slot_key"], item["action"])
     bl = load_blacklist()
     if sig in bl.get("signatures", {}):

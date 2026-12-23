@@ -94,6 +94,11 @@ def handle_pre_invocation(payload: Dict[str, Any]) -> Dict[str, Any]:
         return {}
 
     new_ids = [item["id"] for item in res["items"]]
+    step_num = int(payload.get("initialNumSteps", 0))
+    injected_at = dict(state.get("injected_at_step", {}))
+    for eid in new_ids:
+        injected_at.setdefault(eid, step_num)
+    state["injected_at_step"] = injected_at
     state["injected_exp_ids"] = sorted(already_injected | set(new_ids))
     _save_state(state_file, state)
 
