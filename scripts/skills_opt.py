@@ -393,10 +393,113 @@ def _truncate_preview(text: str, max_lines: int, max_chars: int) -> str:
     return out
 
 
+def _tokenize_trigger_text(text: str) -> Set[str]:
+    lower = (text or "").lower()
+    ascii_toks = set(re.findall(r"[a-z0-9_./-]{2,}", lower))
+    cjk_chunks = re.findall(r"[\u4e00-\u9fff]{2,}", lower)
+    toks: Set[str] = set(ascii_toks)
+    for chunk in cjk_chunks:
+        toks.add(chunk)
+        for i in range(len(chunk) - 1):
+            toks.add(chunk[i : i + 2])
+    return toks
+
+
+def validate_trigger_eval(
+    skill_name: str,
+    description: str,
+    trigger_eval: Any,
+    *,
+    description_changed: bool,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Deterministic zero-token structural gate + lexical advisory for skill trigger_eval."""
+    cfg = cfg or load_config()
+    sk_cfg = cfg["skills"]
+    require_on_change = bool(sk_cfg.get("require_trigger_eval_on_desc_change", True))
+    min_pos = int(sk_cfg.get("trigger_eval_min_positive", 3))
+    min_neg = int(sk_cfg.get("trigger_eval_min_negative", 3))
+
+    if trigger_eval is None:
+        if description_changed and require_on_change:
+            return {
+                "checked": True,
+                "passed": False,
+                "hard_failures": [
+                    f"SKILL.md description changed without trigger_eval (need >= {min_pos} positive and >= {min_neg} negative examples)."
+                ],
+                "advisories": [],
+                "positive_count": 0,
+                "negative_count": 0,
+            }
+        return {
+            "checked": False,
+            "passed": True,
+            "hard_failures": [],
+            "advisories": [],
+            "positive_count": 0,
+            "negative_count": 0,
+        }
+
+    hard_failures: List[str] = []
+    advisories: List[str] = []
+    if not isinstance(trigger_eval, dict):
+        return {
+            "checked": True,
+            "passed": False,
+            "hard_failures": ["trigger_eval must be a dict with 'positive' and 'negative' string lists."],
+            "advisories": [],
+            "positive_count": 0,
+            "negative_count": 0,
+        }
+
+    raw_pos = trigger_eval.get("positive")
+    raw_neg = trigger_eval.get("negative")
+    pos = [str(x).strip() for x in raw_pos if isinstance(x, str) and str(x).strip()] if isinstance(raw_pos, list) else []
+    neg = [str(x).strip() for x in raw_neg if isinstance(x, str) and str(x).strip()] if isinstance(raw_neg, list) else []
+
+    pos_norm = {p.lower() for p in pos}
+    neg_norm = {n.lower() for n in neg}
+
+    if len(pos_norm) < min_pos:
+        hard_failures.append(f"trigger_eval requires at least {min_pos} unique non-empty positive examples (got {len(pos_norm)}).")
+    if len(neg_norm) < min_neg:
+        hard_failures.append(f"trigger_eval requires at least {min_neg} unique non-empty negative examples (got {len(neg_norm)}).")
+
+    overlap = pos_norm & neg_norm
+    if overlap:
+        hard_failures.append(f"trigger_eval positive and negative examples overlap: {sorted(overlap)[:3]}.")
+
+    desc_tokens = _tokenize_trigger_text(f"{skill_name} {description}")
+    pos_hits = sum(1 for p in pos if _tokenize_trigger_text(p) & desc_tokens)
+    neg_collisions = sum(1 for n in neg if len(_tokenize_trigger_text(n) & desc_tokens) >= 3)
+
+    if pos and pos_hits == 0:
+        advisories.append(
+            "trigger_eval_advisory: none of the positive examples share lexical tokens with skill name/description (verify phrasing)."
+        )
+    if neg and neg_collisions > 0:
+        advisories.append(
+            f"trigger_eval_advisory: {neg_collisions} negative example(s) strongly overlap description tokens (check trigger boundary)."
+        )
+
+    return {
+        "checked": True,
+        "passed": len(hard_failures) == 0,
+        "hard_failures": hard_failures,
+        "advisories": advisories,
+        "positive_count": len(pos_norm),
+        "negative_count": len(neg_norm),
+        "positive_lexical_hits": pos_hits,
+        "negative_lexical_collisions": neg_collisions,
+    }
+
+
 def validate_skill_patch(
     skill_name: str,
     file_updates: Dict[str, str],
     cfg: Optional[Dict[str, Any]] = None,
+    trigger_eval: Any = None,
 ) -> Dict[str, Any]:
     cfg = cfg or load_config()
     sk_cfg = cfg["skills"]
@@ -414,6 +517,7 @@ def validate_skill_patch(
     advisories: List[str] = []
     diffs: Dict[str, str] = {}
     hard_failures: List[str] = []
+    trigger_eval_result: Dict[str, Any] = {"checked": False, "passed": True, "hard_failures": [], "advisories": []}
 
     for rel_path, new_content in file_updates.items():
         if not isinstance(new_content, str):
@@ -443,6 +547,7 @@ def validate_skill_patch(
                 hard_failures.append(f"Text security scan failed for {rel_path}")
 
         if rel_path == "SKILL.md":
+            old_fm = parse_skill_frontmatter(old_content)
             fm = parse_skill_frontmatter(new_content)
             if not fm["valid"]:
                 hard_failures.append(f"Invalid SKILL.md frontmatter: {fm['error']}")
@@ -455,6 +560,16 @@ def validate_skill_patch(
                     advisories.append(
                         f"body_advisory: {fm['body_lines']} lines > {sk_cfg['body_advisory_lines']}"
                     )
+                desc_changed = fm["description"].strip() != old_fm.get("description", "").strip()
+                trigger_eval_result = validate_trigger_eval(
+                    fm["name"] or skill_name,
+                    fm["description"],
+                    trigger_eval,
+                    description_changed=desc_changed,
+                    cfg=cfg,
+                )
+                hard_failures.extend(trigger_eval_result["hard_failures"])
+                advisories.extend(trigger_eval_result["advisories"])
 
     # Temp-copy rehearsal: run --self-test on skill scripts and agy plugin validate --strict
     self_tests: List[Dict[str, Any]] = []
@@ -529,6 +644,7 @@ def validate_skill_patch(
         "script_scans": script_scans,
         "self_tests": self_tests,
         "plugin_validation": plugin_validation,
+        "trigger_eval": trigger_eval_result,
         "diffs": diffs,
         "preview": preview,
     }

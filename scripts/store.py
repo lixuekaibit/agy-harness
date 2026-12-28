@@ -202,6 +202,12 @@ def find_active_by_slot(store: Dict[str, Any], scope: str, slot_key: str) -> Opt
 def _build_record(store: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
     ts = now_iso()
     today = today_iso()
+    category = str(payload.get("category", "tool_guidance")).strip()
+    raw_stage = str(payload.get("rollout_stage", "")).strip().lower()
+    if raw_stage in {"canary", "stable"}:
+        rollout_stage = raw_stage
+    else:
+        rollout_stage = "stable" if category in {"invariant", "script_pointer"} else "canary"
     return {
         "id": _new_exp_id(store),
         "scope": str(payload["scope"]).strip(),
@@ -209,10 +215,11 @@ def _build_record(store: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, A
         "cue": str(payload["cue"]).strip(),
         "action": str(payload["action"]).strip(),
         "anti_pattern": str(payload.get("anti_pattern", "")).strip(),
-        "category": str(payload.get("category", "tool_guidance")).strip(),
+        "category": category,
         "evidence": str(payload.get("evidence", "")).strip(),
         "script_name": str(payload.get("script_name", "")).strip(),
         "source": str(payload.get("source", "reflection")).strip(),
+        "rollout_stage": rollout_stage,
         "created_at": ts,
         "updated_at": ts,
         "supersedes": str(payload.get("supersedes", "")).strip(),
@@ -536,13 +543,15 @@ def record_injection_outcomes(
     cfg: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     if not injected_ids:
-        return {"updated": [], "demoted": []}
+        return {"updated": [], "demoted": [], "promoted_from_canary": []}
     cfg = cfg or load_config()
     max_consec = int(cfg["lifecycle"]["max_consecutive_regressions"])
+    canary_min_helped = int(cfg["lifecycle"].get("canary_min_helped", 1))
     store = load_store()
     today = today_iso()
     updated: List[str] = []
     demoted: List[str] = []
+    promoted_from_canary: List[str] = []
 
     for exp_id in injected_ids:
         item = _find_item(store, exp_id)
@@ -564,11 +573,15 @@ def record_injection_outcomes(
         else:
             stats["helped"] = int(stats.get("helped", 0)) + 1
             stats["consecutive_regressions"] = 0
+            if item.get("rollout_stage") == "canary" and stats["helped"] >= canary_min_helped:
+                item["rollout_stage"] = "stable"
+                item["updated_at"] = now_iso()
+                promoted_from_canary.append(exp_id)
         updated.append(exp_id)
 
     if updated:
         save_store(store, create_snapshot=False)
-    return {"updated": updated, "demoted": demoted}
+    return {"updated": updated, "demoted": demoted, "promoted_from_canary": promoted_from_canary}
 
 
 def render_markdown(store: Optional[Dict[str, Any]] = None) -> Path:

@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 CORRECTION_PATTERNS: List[re.Pattern[str]] = [
     re.compile(r"不要(再)?(用|这样|改|写|删)|别(用|改|删|这样)", re.IGNORECASE),
@@ -25,6 +26,73 @@ _SKILL_FILE_RE = re.compile(r"/skills/([a-z0-9][a-z0-9_-]{0,63})/SKILL\.md\b", r
 _SKILL_SCRIPT_RE = re.compile(r"/skills/([a-z0-9][a-z0-9_-]{0,63})/scripts/", re.IGNORECASE)
 _SKILL_SLASH_RE = re.compile(r"(?:^|\s)/(?:[a-z0-9_-]+:)?([a-z0-9][a-z0-9_-]{1,63})\b")
 
+_FAILURE_TAXONOMY_RULES: List[Tuple[str, re.Pattern[str]]] = [
+    (
+        "sandbox_or_permission",
+        re.compile(
+            r"operation\s+not\s+permitted|permission\s+denied|\[sandbox\]|\bEACCES\b|\bEPERM\b|"
+            r"sandbox\s+errors|read-only\s+file\s+system",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "missing_dependency_or_cmd",
+        re.compile(
+            r"command\s+not\s+found|no\s+module\s+named|cannot\s+find\s+module|"
+            r"no\s+such\s+file\s+or\s+directory|executable\s+file\s+not\s+found|"
+            r"modulenotfounderror|importerror",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "argument_or_usage",
+        re.compile(
+            r"unrecognized\s+arguments|unknown\s+(flag|option)|invalid\s+(option|argument)|"
+            r"missing\s+required\s+argument|\busage:\s",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "syntax_or_build",
+        re.compile(
+            r"syntaxerror|indentationerror|build\s+failed|compile\s+error|"
+            r"exit\s+65|typeerror|referenceerror|cannot\s+compile|compilation\s+failed",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "test_or_assertion",
+        re.compile(
+            r"assertionerror|test\s+failed|\bfailures=\d+|\bfailed\s+\(\d+|"
+            r"assertion\s+failed|pytest|unittest",
+            re.IGNORECASE,
+        ),
+    ),
+]
+
+_SUBCOMMAND_BINARIES = {
+    "git",
+    "npm",
+    "pnpm",
+    "yarn",
+    "uv",
+    "pip",
+    "pip3",
+    "cargo",
+    "go",
+    "docker",
+    "kubectl",
+    "swift",
+    "xcodebuild",
+    "gh",
+    "agy",
+    "colab",
+}
+_INTERPRETER_BINARIES = {"python", "python3", "node", "bash", "sh", "zsh"}
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_WRITE_TOOLS = {"edit_file", "write_file"}
+_LARGE_OUTPUT_BYTES = 20000
+
 
 def classify_error_kind(error_text: str, cmd: str = "") -> str:
     """Classify an error as external transient vs deterministic defect."""
@@ -32,6 +100,85 @@ def classify_error_kind(error_text: str, cmd: str = "") -> str:
     if any(p.search(blob) for p in TRANSIENT_ERROR_PATTERNS):
         return "transient"
     return "deterministic"
+
+
+def classify_failure_taxonomy(error_text: str, cmd: str = "", tool: str = "") -> str:
+    """Classify an error into an actionable failure taxonomy category."""
+    if classify_error_kind(error_text, cmd) == "transient":
+        return "transient_network"
+    blob = f"{error_text} {cmd}".strip()
+    for tag, pat in _FAILURE_TAXONOMY_RULES:
+        if pat.search(blob):
+            return tag
+    if tool and tool != "run_command":
+        return f"tool_{tool}_error"
+    return "other_deterministic"
+
+
+def normalize_error_signature(error_text: str) -> str:
+    """Reduce an error string to a stable signature for grouping near-duplicate failures."""
+    cleaned = _strip_step_timestamps(error_text or "")
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    core = ""
+    for ln in reversed(lines):
+        low = ln.lower()
+        if low.startswith("command exited with code") or low == "command output:" or low == "[sandbox]":
+            continue
+        core = ln
+        break
+    if not core and lines:
+        core = lines[-1]
+    core = re.sub(r"0x[0-9a-fA-F]+", "<hex>", core)
+    core = re.sub(r"\bline\s+\d+\b", "line <n>", core, flags=re.IGNORECASE)
+    core = re.sub(r"\b\d{4,}\b", "<num>", core)
+    return " ".join(core.lower().split())[:100]
+
+
+def command_family_key(cmd: str) -> str:
+    """Derive a safe grouping key so minor flag tweaks do not evade circuit breaking."""
+    norm = " ".join((cmd or "").strip().split())
+    if not norm:
+        return ""
+    # Focus on the primary command segment if preceded by a simple cd ... &&
+    head = norm
+    if "&&" in head:
+        parts = [p.strip() for p in head.split("&&") if p.strip()]
+        if len(parts) >= 2 and parts[0].startswith("cd "):
+            head = parts[1]
+        else:
+            head = parts[0]
+    try:
+        tokens = shlex.split(head)
+    except ValueError:
+        tokens = head.split()
+    idx = 0
+    while idx < len(tokens) and _ENV_ASSIGN_RE.match(tokens[idx]):
+        idx += 1
+    if idx >= len(tokens):
+        return ""
+    exe = Path(tokens[idx]).name.lower()
+    rest = tokens[idx + 1 :]
+
+    if exe in _INTERPRETER_BINARIES:
+        for i, tok in enumerate(rest):
+            if tok == "-m" and i + 1 < len(rest):
+                return f"{exe}:-m:{rest[i + 1].lower()}"
+            if tok == "-c":
+                return f"{exe}:-c"
+            if not tok.startswith("-"):
+                return f"{exe}:{Path(tok).name.lower()}"
+        return exe
+
+    if exe in _SUBCOMMAND_BINARIES:
+        for tok in rest:
+            if not tok.startswith("-"):
+                return f"{exe}:{tok.lower()}"
+        return exe
+
+    for tok in rest:
+        if not tok.startswith("-"):
+            return f"{exe}:{Path(tok).name.lower()}"
+    return exe
 
 
 def extract_active_skills(
@@ -244,6 +391,14 @@ def analyze_transcript(
             "new_error_events": [],
             "active_skills": [],
             "active_skill_steps": {},
+            "failure_taxonomy": {},
+            "trajectory": {
+                "failure_taxonomy": {},
+                "duplicate_reads": 0,
+                "blind_retry_streaks": 0,
+                "large_tool_outputs": 0,
+                "flags": [],
+            },
         }
 
     steps = _iter_transcript_steps(Path(transcript_path).expanduser())
@@ -261,6 +416,13 @@ def analyze_transcript(
     error_tools: List[str] = []
     error_blobs: List[str] = []
     new_error_events: List[Dict[str, Any]] = []
+    failure_taxonomy: Dict[str, int] = {}
+    seen_read_keys: set[Tuple[str, str, str]] = set()
+    duplicate_reads = 0
+    large_tool_outputs = 0
+    blind_retry_streaks = 0
+    last_fail_family = ""
+    fail_family_run = 0
 
     for pos, step in enumerate(steps):
         if step["index"] > last_step_index:
@@ -269,7 +431,29 @@ def analyze_transcript(
             turns += 1
         if step["tool"]:
             tool_calls += 1
-            tool_return_bytes += len(step["output"].encode("utf-8"))
+            out_bytes = len(step["output"].encode("utf-8"))
+            tool_return_bytes += out_bytes
+            is_new = step["index"] > min_step_index
+
+            if is_new and out_bytes >= _LARGE_OUTPUT_BYTES:
+                large_tool_outputs += 1
+
+            if is_new and step["tool"] == "read_file":
+                args = step["args"]
+                r_path = _unwrap_json_str(args.get("Path") or args.get("path") or "").strip()
+                r_start = str(args.get("StartLine", "") or "")
+                r_end = str(args.get("EndLine", "") or "")
+                if r_path:
+                    r_key = (r_path, r_start, r_end)
+                    if r_key in seen_read_keys:
+                        duplicate_reads += 1
+                    else:
+                        seen_read_keys.add(r_key)
+
+            if step["tool"] in _WRITE_TOOLS:
+                last_fail_family = ""
+                fail_family_run = 0
+
             is_err = bool(step["is_error"])
             if is_err:
                 tool_errors += 1
@@ -277,13 +461,24 @@ def analyze_transcript(
                 error_tools.append(step["tool"])
                 cmd_norm = normalize_command(step["args"])
                 error_blobs.append(f"{cmd_norm} {step['error']}".strip())
-                if step["index"] > min_step_index:
+                if is_new:
                     new_tool_errors += 1
                     err_kind = classify_error_kind(step["error"], cmd_norm)
+                    tax = classify_failure_taxonomy(step["error"], cmd_norm, step["tool"])
+                    failure_taxonomy[tax] = failure_taxonomy.get(tax, 0) + 1
                     if err_kind == "transient":
                         new_transient_errors += 1
                     else:
                         new_deterministic_errors += 1
+                    if step["tool"] == "run_command":
+                        fam = command_family_key(cmd_norm)
+                        if fam and fam == last_fail_family:
+                            fail_family_run += 1
+                            if fail_family_run == 2:
+                                blind_retry_streaks += 1
+                        else:
+                            last_fail_family = fam
+                            fail_family_run = 1
                     new_error_indices.append(pos)
                     new_error_events.append(
                         {
@@ -292,8 +487,30 @@ def analyze_transcript(
                             "cmd": cmd_norm,
                             "error": step["error"],
                             "error_kind": err_kind,
+                            "taxonomy": tax,
                         }
                     )
+            elif step["tool"] == "run_command":
+                last_fail_family = ""
+                fail_family_run = 0
+
+    trajectory_flags: List[str] = []
+    if blind_retry_streaks > 0:
+        trajectory_flags.append("blind_retries")
+    if duplicate_reads >= 2:
+        trajectory_flags.append("duplicate_reads")
+    if large_tool_outputs >= 2:
+        trajectory_flags.append("large_outputs")
+    if failure_taxonomy.get("sandbox_or_permission", 0) > 0:
+        trajectory_flags.append("sandbox_blocks")
+
+    trajectory = {
+        "failure_taxonomy": failure_taxonomy,
+        "duplicate_reads": duplicate_reads,
+        "blind_retry_streaks": blind_retry_streaks,
+        "large_tool_outputs": large_tool_outputs,
+        "flags": trajectory_flags,
+    }
 
     # Build compact slices around errors only (step - 1 .. step + 1), bounded by max_slice_chars.
     target_err_indices = new_error_indices if new_error_indices else error_indices
@@ -337,22 +554,33 @@ def analyze_transcript(
         "new_error_events": new_error_events,
         "active_skills": sorted(active_skill_steps.keys()),
         "active_skill_steps": active_skill_steps,
+        "failure_taxonomy": failure_taxonomy,
+        "trajectory": trajectory,
     }
 
 
-def count_recent_consecutive_command_failures(
+def analyze_recent_command_failures(
     transcript_path: Optional[str],
     target_command: str,
     tail_bytes: int = 65536,
-) -> int:
-    """O(1) tail reader for PreToolUse circuit breaker without PostToolUse overhead."""
+) -> Dict[str, Any]:
+    """O(1) tail reader for PreToolUse circuit breaker with exact + family/error grouping."""
+    empty = {
+        "exact_failures": 0,
+        "family_failures": 0,
+        "effective_failures": 0,
+        "family_key": command_family_key(target_command),
+        "last_error_sig": "",
+        "match_mode": "none",
+    }
     if not transcript_path or not target_command:
-        return 0
+        return empty
     path = Path(transcript_path).expanduser()
     if not path.exists():
-        return 0
+        return empty
 
     norm_target = " ".join(target_command.strip().split())
+    target_family = command_family_key(norm_target)
     try:
         size = path.stat().st_size
         with path.open("rb") as fh:
@@ -361,9 +589,9 @@ def count_recent_consecutive_command_failures(
                 fh.readline()  # discard partial first line
             chunk = fh.read().decode("utf-8", errors="replace")
     except OSError:
-        return 0
+        return empty
 
-    cmd_steps: List[Dict[str, Any]] = []
+    relevant_steps: List[Dict[str, Any]] = []
     pending_calls: List[Dict[str, Any]] = []
     for idx, line in enumerate(chunk.splitlines()):
         line = line.strip()
@@ -376,15 +604,160 @@ def count_recent_consecutive_command_failures(
         if not isinstance(raw, dict):
             continue
         st = _extract_step_fields(raw, idx, pending_calls)
-        if st["tool"] == "run_command":
-            cmd_steps.append(st)
+        if st["tool"] == "run_command" or st["tool"] in _WRITE_TOOLS:
+            relevant_steps.append(st)
 
-    consecutive = 0
-    for st in reversed(cmd_steps):
-        is_err = bool(st["is_error"])
-        cmd = normalize_command(st["args"])
-        if is_err and cmd == norm_target:
-            consecutive += 1
+    exact = 0
+    for st in reversed(relevant_steps):
+        if st["tool"] != "run_command":
+            continue
+        if bool(st["is_error"]) and normalize_command(st["args"]) == norm_target:
+            exact += 1
         else:
             break
-    return consecutive
+
+    family = 0
+    last_sig = ""
+    require_same_sig = target_family.endswith(":-c")
+    if target_family:
+        for st in reversed(relevant_steps):
+            if st["tool"] in _WRITE_TOOLS:
+                # Code edits between command retries represent active debugging, not blind retry.
+                break
+            if st["tool"] != "run_command":
+                continue
+            if not bool(st["is_error"]):
+                break
+            cmd = normalize_command(st["args"])
+            if command_family_key(cmd) != target_family:
+                break
+            sig = normalize_error_signature(st["error"])
+            if not last_sig:
+                last_sig = sig
+            elif require_same_sig and sig != last_sig:
+                break
+            family += 1
+
+    if exact >= family and exact > 0:
+        mode = "exact"
+        eff = exact
+    elif family > 0:
+        mode = "family"
+        eff = family
+    else:
+        mode = "none"
+        eff = 0
+
+    return {
+        "exact_failures": exact,
+        "family_failures": family,
+        "effective_failures": eff,
+        "family_key": target_family,
+        "last_error_sig": last_sig,
+        "match_mode": mode,
+    }
+
+
+def count_recent_consecutive_command_failures(
+    transcript_path: Optional[str],
+    target_command: str,
+    tail_bytes: int = 65536,
+) -> int:
+    """Backward-compatible wrapper returning exact consecutive failure count."""
+    return int(analyze_recent_command_failures(transcript_path, target_command, tail_bytes)["exact_failures"])
+
+
+def update_incremental_budget(
+    transcript_path: Optional[str],
+    state: Dict[str, Any],
+) -> Dict[str, Any]:
+    """O(1) incremental byte-offset tracker for per-turn and per-session tool budgets."""
+    budget = state.setdefault(
+        "budget",
+        {
+            "file_offset": 0,
+            "session_tool_calls": 0,
+            "session_return_bytes": 0,
+            "session_errors": 0,
+            "turn_tool_calls": 0,
+            "turn_return_bytes": 0,
+            "turn_errors": 0,
+            "turn_warn_level": 0,
+            "session_warn_level": 0,
+            "pending_tools": [],
+        },
+    )
+    if not transcript_path:
+        return budget
+    path = Path(transcript_path).expanduser()
+    if not path.exists():
+        return budget
+
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return budget
+
+    offset = int(budget.get("file_offset", 0))
+    if offset > size:
+        offset = 0
+        budget["session_tool_calls"] = 0
+        budget["session_return_bytes"] = 0
+        budget["session_errors"] = 0
+        budget["turn_tool_calls"] = 0
+        budget["turn_return_bytes"] = 0
+        budget["turn_errors"] = 0
+        budget["turn_warn_level"] = 0
+        budget["session_warn_level"] = 0
+        budget["pending_tools"] = []
+
+    if offset == size:
+        return budget
+
+    pending_calls: List[Dict[str, Any]] = [
+        {"name": name, "args": {}} for name in list(budget.get("pending_tools", []))
+    ]
+    try:
+        with path.open("rb") as fh:
+            fh.seek(offset)
+            raw_bytes = fh.read()
+            new_offset = fh.tell()
+    except OSError:
+        return budget
+
+    # Only consume complete newline-terminated lines so partial writes are never misparsed.
+    last_nl = raw_bytes.rfind(b"\n")
+    if last_nl == -1:
+        return budget
+    consumed = raw_bytes[: last_nl + 1]
+    budget["file_offset"] = offset + len(consumed)
+
+    text = consumed.decode("utf-8", errors="replace")
+    for idx, line in enumerate(text.splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        st = _extract_step_fields(rec, idx, pending_calls)
+        if st["type"] == "USER_INPUT":
+            budget["turn_tool_calls"] = 0
+            budget["turn_return_bytes"] = 0
+            budget["turn_errors"] = 0
+            budget["turn_warn_level"] = 0
+        if st["tool"]:
+            out_bytes = len(st["output"].encode("utf-8"))
+            budget["session_tool_calls"] = int(budget.get("session_tool_calls", 0)) + 1
+            budget["session_return_bytes"] = int(budget.get("session_return_bytes", 0)) + out_bytes
+            budget["turn_tool_calls"] = int(budget.get("turn_tool_calls", 0)) + 1
+            budget["turn_return_bytes"] = int(budget.get("turn_return_bytes", 0)) + out_bytes
+            if st["is_error"]:
+                budget["session_errors"] = int(budget.get("session_errors", 0)) + 1
+                budget["turn_errors"] = int(budget.get("turn_errors", 0)) + 1
+
+    budget["pending_tools"] = [str(c.get("name", "")) for c in pending_calls[-8:]]
+    return budget

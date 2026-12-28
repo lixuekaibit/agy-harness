@@ -31,9 +31,18 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "script_stale_days": 45,
         "max_consecutive_regressions": 2,
         "script_max_consecutive_failures": 2,
+        "canary_min_helped": 1,
         "circuit_breaker_enabled": True,
         "circuit_breaker_threshold": 3,
         "circuit_breaker_decision": "ask",
+        "command_guard_enabled": True,
+        "command_guard_decision": "ask",
+        "budget_guard_enabled": True,
+        "budget_turn_tool_calls": 40,
+        "budget_turn_return_bytes": 245760,
+        "budget_turn_errors": 6,
+        "budget_session_tool_calls": 150,
+        "budget_session_return_bytes": 716800,
     },
     "approval": {
         "auto_approve_low_risk_text": False,
@@ -51,6 +60,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "consecutive_anomalies_advisory": 2,
         "preview_max_lines": 60,
         "preview_max_chars": 2500,
+        "require_trigger_eval_on_desc_change": True,
+        "trigger_eval_min_positive": 3,
+        "trigger_eval_min_negative": 3,
     },
 }
 

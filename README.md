@@ -6,9 +6,10 @@ A lightweight, low-context, self-optimizing harness plugin for Google Antigravit
 
 - Zero external dependencies: pure Python 3 standard library.
 - Cache-friendly low-context injection:
-  - `SessionStart` injects at most 2 high-confidence repo entries (<= 650 bytes) once per session.
+  - `SessionStart` injects at most 2 verified stable repo entries (<= 650 bytes) once per session; new `tool_guidance`/`guardrail` rules start in `canary` until verified via `PreInvocation`.
   - `PreInvocation` runs only at `invocationNum == 0` with debouncing, injects at most 2 dynamic matches (<= 700 bytes), and shows a zero-token user status line via `metadata.user_markdown`.
-  - No `PostToolUse` hook overhead; telemetry and regression tracking run once in `Stop`.
+  - `PreToolUse` runs deterministic `run_command` safety guardrails, command-family circuit breaking, and O(1) incremental P95 budget checkpoints.
+  - No `PostToolUse` hook overhead; trajectory taxonomy, telemetry, and regression tracking run once in `Stop`.
 - Conflict-free bounded experience store (`experience.json` + auto-rendered `EXPERIENCE.md`):
   - Enforces strict character caps and per-scope active limits (`global`, `lang`, `tool`, `repo`).
   - Unique `(scope, slot_key)` active constraint with 4-state atomic mutations (`ADD`, `MERGE`, `SUPERSEDE`, `SCOPE_SPLIT`), plus cross-repo `PROMOTE_SCOPE` and `PROMOTE_SCRIPT`.
@@ -50,9 +51,10 @@ python3 scripts/exp_cli.py show EXP-001
 python3 scripts/exp_cli.py remove EXP-001
 python3 scripts/exp_cli.py restore EXP-001
 
-# Review queued proposals and check store health
+# Review queued proposals, check store health, and run zero-token regression
 python3 scripts/exp_cli.py proposals list
 python3 scripts/exp_cli.py health
+python3 scripts/exp_cli.py regress --cwd .
 ```
 
 ## Running Tests

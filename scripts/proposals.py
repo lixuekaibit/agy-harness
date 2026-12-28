@@ -69,7 +69,12 @@ def create_proposal(
         file_updates = payload.get("file_updates")
         if not skill_name or not isinstance(file_updates, dict) or not file_updates:
             raise ValueError("PATCH_SKILL requires payload with 'skill_name' and non-empty 'file_updates' dict.")
-        validation = validate_skill_patch(skill_name, file_updates, cfg)
+        validation = validate_skill_patch(
+            skill_name,
+            file_updates,
+            cfg,
+            trigger_eval=payload.get("trigger_eval"),
+        )
         prop_id = _next_proposal_id()
         proposal = {
             "proposal_id": prop_id,
@@ -98,6 +103,7 @@ def create_proposal(
                 "script_scans": validation["script_scans"],
                 "self_tests": validation["self_tests"],
                 "plugin_validation": validation["plugin_validation"],
+                "trigger_eval": validation["trigger_eval"],
             },
             "diffs": validation["diffs"],
             "preview": validation["preview"],

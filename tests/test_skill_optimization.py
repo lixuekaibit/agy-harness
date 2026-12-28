@@ -168,6 +168,18 @@ class SkillOptimizationTests(unittest.TestCase):
             {
                 "skill_name": "demo-upscale",
                 "summary": "Add detailed documentation without truncation",
+                "trigger_eval": {
+                    "positive": [
+                        "Upscale this photo on Colab",
+                        "Make my image 4K with demo-upscale",
+                        "Run image upscale cleanly",
+                    ],
+                    "negative": [
+                        "Format my Python imports",
+                        "Deploy a Docker container",
+                        "Summarize this git diff",
+                    ],
+                },
                 "file_updates": {"SKILL.md": new_md},
             },
             rationale="Verify soft advisory does not block or truncate content.",
@@ -270,6 +282,60 @@ class SkillOptimizationTests(unittest.TestCase):
         self.assertEqual(health["skill_health"]["broken_skill_scripts"], [])
         fm = parse_skill_frontmatter((self.demo_skill / "SKILL.md").read_text(encoding="utf-8"))
         self.assertTrue(fm["valid"])
+
+    def test_trigger_eval_gate_on_description_change(self) -> None:
+        new_md = (
+            "---\n"
+            "name: demo-upscale\n"
+            "description: Upscale images to 4K or 8K on Colab GPU.\n"
+            "---\n\n"
+            "# Demo Upscale\n\n"
+            "1. Confirm GPU and resolution.\n"
+        )
+        # Missing trigger_eval when description changes must fail hard gate
+        missing = create_proposal(
+            "PATCH_SKILL",
+            {
+                "skill_name": "demo-upscale",
+                "summary": "Update description without trigger_eval",
+                "file_updates": {"SKILL.md": new_md},
+            },
+        )["proposal"]
+        self.assertFalse(missing["security"]["passed"])
+        self.assertFalse(missing["security"]["trigger_eval"]["passed"])
+
+        # Overlapping positive/negative must fail hard gate
+        overlap = create_proposal(
+            "PATCH_SKILL",
+            {
+                "skill_name": "demo-upscale",
+                "summary": "Overlapping trigger_eval",
+                "trigger_eval": {
+                    "positive": ["Upscale image to 4K", "Upscale photo on Colab", "Make picture 8K"],
+                    "negative": ["Upscale image to 4K", "Check git status", "Run unit tests"],
+                },
+                "file_updates": {"SKILL.md": new_md},
+            },
+        )["proposal"]
+        self.assertFalse(overlap["security"]["passed"])
+
+        # Valid 3+3 non-overlapping trigger_eval passes
+        valid = create_proposal(
+            "PATCH_SKILL",
+            {
+                "skill_name": "demo-upscale",
+                "summary": "Valid description change",
+                "trigger_eval": {
+                    "positive": ["Upscale image to 4K", "Upscale photo on Colab GPU", "Make picture 8K"],
+                    "negative": ["Check git status", "Run unit tests", "Refactor SQL query"],
+                },
+                "file_updates": {"SKILL.md": new_md},
+            },
+        )["proposal"]
+        self.assertTrue(valid["security"]["passed"])
+        self.assertTrue(valid["security"]["trigger_eval"]["passed"])
+        self.assertEqual(valid["security"]["trigger_eval"]["positive_count"], 3)
+        self.assertEqual(valid["security"]["trigger_eval"]["negative_count"], 3)
 
 
 if __name__ == "__main__":

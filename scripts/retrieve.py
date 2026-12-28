@@ -119,6 +119,10 @@ def retrieve_for_session_start(cwd: Optional[str], cfg: Optional[Dict[str, Any]]
         stats = item.get("stats", {})
         if int(stats.get("consecutive_regressions", 0)) > 0:
             continue
+        # Hold newly created canary entries out of SessionStart until verified via PreInvocation.
+        canary_min = int(cfg["lifecycle"].get("canary_min_helped", 1))
+        if item.get("rollout_stage") == "canary" and int(stats.get("helped", 0)) < canary_min:
+            continue
         # Prioritize script pointers and high-helped repo invariants at session start.
         bonus = 1.5 if item.get("category") in {"script_pointer", "invariant"} else 0.5
         score = 4.0 + bonus + min(2.0, int(stats.get("helped", 0)) * 0.2)

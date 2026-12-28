@@ -26,6 +26,7 @@ from scripts.proposals import (
     get_proposal,
     list_proposals,
 )
+from scripts.retrieve import retrieve_for_pre_invocation
 from scripts.skills_opt import inspect_plugin_skills, rollback_skill_snapshot
 from scripts.store import (
     SCOPE_PRECEDENCE,
@@ -35,6 +36,7 @@ from scripts.store import (
     restore_experience,
     rollback,
     scope_kind,
+    validate_experience_fields,
 )
 from scripts.toolbox import load_registry
 from scripts.transcript_analyzer import analyze_transcript
@@ -177,10 +179,13 @@ def compute_health_report() -> Dict[str, Any]:
     by_scope: Dict[str, int] = {}
     slot_counts: Dict[str, List[str]] = {}
     stale_ids: List[str] = []
+    canary_ids: List[str] = []
     needs_review_ids = [x["id"] for x in items if x.get("status") == "needs_review"]
 
     for item in active:
         by_scope[item["scope"]] = by_scope.get(item["scope"], 0) + 1
+        if item.get("rollout_stage") == "canary":
+            canary_ids.append(item["id"])
         key = f"{item['scope']}::{item['slot_key']}"
         slot_counts.setdefault(key, []).append(item["id"])
         last_used = str(item.get("stats", {}).get("last_used", "") or item.get("created_at", "")[:10])
@@ -223,6 +228,7 @@ def compute_health_report() -> Dict[str, Any]:
         "by_scope": by_scope,
         "slot_conflicts": slot_conflicts,
         "stale_ids": stale_ids,
+        "canary_ids": canary_ids,
         "needs_review_ids": needs_review_ids,
         "broken_scripts": broken_scripts,
         "pending_proposals": len(list_proposals("pending")),
@@ -289,6 +295,64 @@ def run_probe_preflight(cwd: Optional[str]) -> Dict[str, Any]:
     }
 
 
+def run_deterministic_regression(cwd: Optional[str] = None) -> Dict[str, Any]:
+    """Zero-token local regression check across store schema, skills, and pending slices."""
+    cfg = load_config()
+    store = load_store()
+    active = [x for x in store.get("items", []) if x.get("status") == "active"]
+
+    schema_errors: List[str] = []
+    slot_map: Dict[str, List[str]] = {}
+    canary_ids: List[str] = []
+    for item in active:
+        try:
+            validate_experience_fields(item, cfg)
+        except ValueError as exc:
+            schema_errors.append(f"{item.get('id', '?')}: {exc}")
+        key = f"{item.get('scope')}::{item.get('slot_key')}"
+        slot_map.setdefault(key, []).append(str(item.get("id", "?")))
+        if item.get("rollout_stage") == "canary":
+            canary_ids.append(str(item.get("id", "?")))
+
+    slot_conflicts = {k: v for k, v in slot_map.items() if len(v) > 1}
+    skill_health = inspect_plugin_skills(run_self_tests=True)
+    invalid_skills = [s["name"] for s in skill_health["skills"] if not s["valid_frontmatter"]]
+
+    # Replay pending anomaly slices against retrieval to check rule coverage without LLM tokens.
+    slice_files = sorted(pending_slices_dir().glob("*.json"))[-10:]
+    slices_checked = 0
+    slices_covered = 0
+    for sf in slice_files:
+        try:
+            sdata = json.loads(sf.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        slices_checked += 1
+        query_parts: List[str] = list(sdata.get("user_corrections", []))
+        for ev in sdata.get("error_slices", [])[:4]:
+            if isinstance(ev, dict):
+                query_parts.append(str(ev.get("cmd", "")))
+                query_parts.append(str(ev.get("error", "")))
+        query = " ".join(p for p in query_parts if p).strip()
+        if query:
+            res = retrieve_for_pre_invocation(cwd, query, cfg=cfg)
+            if res["items"] or sdata.get("active_skills"):
+                slices_covered += 1
+
+    passed = not schema_errors and not slot_conflicts and not invalid_skills and not skill_health["broken_skill_scripts"]
+    return {
+        "passed": passed,
+        "active_experiences": len(active),
+        "canary_ids": canary_ids,
+        "schema_errors": schema_errors,
+        "slot_conflicts": slot_conflicts,
+        "invalid_skills": invalid_skills,
+        "broken_skill_scripts": skill_health["broken_skill_scripts"],
+        "slices_replayed": slices_checked,
+        "slices_covered": slices_covered,
+    }
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="exp_cli.py", description="Manage agy-harness experiences and proposals")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -347,6 +411,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     p_pf = sub.add_parser("preflight", help="Check whether workspace is ready for branch Probe")
     p_pf.add_argument("--cwd", default=".")
+
+    p_reg = sub.add_parser("regress", help="Run zero-token deterministic regression checks")
+    p_reg.add_argument("--cwd", default=".")
 
     ns = parser.parse_args(argv)
     try:
@@ -462,6 +529,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         if ns.cmd == "preflight":
             print(json.dumps(run_probe_preflight(ns.cwd), ensure_ascii=False, indent=2))
             return 0
+
+        if ns.cmd == "regress":
+            rep = run_deterministic_regression(ns.cwd)
+            print(json.dumps(rep, ensure_ascii=False, indent=2))
+            return 0 if rep["passed"] else 1
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

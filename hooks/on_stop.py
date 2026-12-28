@@ -128,7 +128,9 @@ def _load_state(state_file: Path) -> Dict[str, Any]:
 def _save_state(state_file: Path, state: Dict[str, Any]) -> None:
     try:
         tmp = state_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.write_text(
+            json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
         tmp.replace(state_file)
     except OSError:
         pass
@@ -162,13 +164,17 @@ def _detect_regressions(
             out[eid] = False
             continue
         since_step = int(injected_at_step.get(eid, 0))
-        relevant = [ev for ev in new_error_events if int(ev.get("index", 0)) >= since_step]
+        relevant = [
+            ev for ev in new_error_events if int(ev.get("index", 0)) >= since_step
+        ]
         if not relevant:
             out[eid] = False
             continue
 
         cmd_blob = "\n".join(str(ev.get("cmd", "")) for ev in relevant).lower()
-        err_blob = "\n".join(f"{ev.get('cmd', '')} {ev.get('error', '')}" for ev in relevant).lower()
+        err_blob = "\n".join(
+            f"{ev.get('cmd', '')} {ev.get('error', '')}" for ev in relevant
+        ).lower()
 
         anti_tokens = _extract_anti_tokens(str(item.get("anti_pattern", "")))
         slot = str(item.get("slot_key", "")).strip().lower()
@@ -219,7 +225,9 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
     new_corrections = len(user_corrections) > last_corr_count
 
     regressions = _detect_regressions(injected_ids, new_error_events, injected_at_step)
-    outcome = record_injection_outcomes(injected_ids, had_matching_regression=regressions)
+    outcome = record_injection_outcomes(
+        injected_ids, had_matching_regression=regressions
+    )
 
     newly_counted_skills = record_skill_run(
         metrics.get("active_skill_steps", {}),
@@ -231,7 +239,11 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
     )
     counted_skills.update(newly_counted_skills)
 
-    anomaly = (new_errors >= 2) or (new_errors >= 1 and metrics["tool_errors"] >= 2) or new_corrections
+    anomaly = (
+        (new_errors >= 2)
+        or (new_errors >= 1 and metrics["tool_errors"] >= 2)
+        or new_corrections
+    )
     record = {
         "timestamp": now_iso(),
         "conversation_id": conv_id,
@@ -246,8 +258,11 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
         "tool_return_bytes": metrics["tool_return_bytes"],
         "user_corrections": len(user_corrections),
         "active_skills": list(metrics.get("active_skills", [])),
+        "failure_taxonomy": dict(metrics.get("failure_taxonomy", {})),
+        "trajectory_flags": list(metrics.get("trajectory", {}).get("flags", [])),
         "injected_exp_ids": injected_ids,
         "demoted_exp_ids": outcome.get("demoted", []),
+        "promoted_from_canary": outcome.get("promoted_from_canary", []),
         "anomaly": anomaly,
     }
     tel_path = telemetry_jsonl_path()
@@ -255,14 +270,20 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
     with tel_path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-    state["last_analyzed_step_index"] = int(metrics.get("last_step_index", last_analyzed))
+    state["last_analyzed_step_index"] = int(
+        metrics.get("last_step_index", last_analyzed)
+    )
     state["last_correction_count"] = len(user_corrections)
     state["counted_skills"] = sorted(counted_skills)
     _save_state(state_file, state)
 
     if anomaly:
-        safe_id = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in conv_id)[:40]
-        slice_file = pending_slices_dir() / f"{now_iso().replace(':', '')}_{safe_id}.json"
+        safe_id = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in conv_id)[
+            :40
+        ]
+        slice_file = (
+            pending_slices_dir() / f"{now_iso().replace(':', '')}_{safe_id}.json"
+        )
         slice_payload = {
             "timestamp": now_iso(),
             "conversation_id": conv_id,
@@ -271,9 +292,13 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
             "active_skills": list(metrics.get("active_skills", [])),
             "user_corrections": user_corrections,
             "error_tools": metrics["error_tools"],
+            "trajectory": metrics.get("trajectory", {}),
             "error_slices": metrics["error_slices"],
         }
-        slice_file.write_text(json.dumps(slice_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        slice_file.write_text(
+            json.dumps(slice_payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
         # Keep only the latest 20 pending slices.
         existing = sorted(pending_slices_dir().glob("*.json"))
         if len(existing) > 20:

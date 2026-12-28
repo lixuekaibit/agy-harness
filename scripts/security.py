@@ -347,3 +347,89 @@ def scan_skill_script(source: str) -> Dict[str, Any]:
         "risk_level": risk_level,
         "findings": findings,
     }
+
+
+_SAFE_ENV_TEMPLATE_RE = re.compile(r"\.env\.(example|sample|template|schema|dist)\b", re.IGNORECASE)
+_SAFE_DEV_CMD_PREFIX_RE = re.compile(
+    r"^\s*(git\s+(status|diff|log|show|commit|branch|rev-parse)|rg|grep|pytest|python3?\s+-m\s+unittest)\b",
+    re.IGNORECASE,
+)
+_COMMAND_GUARD_RULES: List[tuple[str, str, re.Pattern[str]]] = [
+    (
+        "CATASTROPHIC_DELETE",
+        "High-risk recursive delete targeting root, home, or parent directory",
+        re.compile(
+            r"(?:^|[;&|]\s*)(sudo\s+)?rm\s+(-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|--recursive\s+--force)\s+"
+            r"(/(\*|\s|$)|~/?(\*|\s|$)|\$HOME/?(\*|\s|$)|\$\{HOME\}/?(\*|\s|$)|\.\.(/|\s|$))",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "REMOTE_PIPE_EXEC",
+        "Piping remote download directly into a shell or interpreter",
+        re.compile(
+            r"\b(curl|wget)\b[^|;\n]*\|\s*(sudo\s+)?(ba|z|da)?sh\b|\b(curl|wget)\b[^|;\n]*\|\s*python3?\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "PRIVILEGE_OR_SANDBOX_BYPASS",
+        "Command attempts to bypass permissions or run privileged destructive delete",
+        re.compile(r"--dangerously-skip-permissions|\bsudo\s+rm\s+-[a-zA-Z]*r", re.IGNORECASE),
+    ),
+    (
+        "DESTRUCTIVE_GIT_PUSH",
+        "Force-pushing to main or master branch",
+        re.compile(
+            r"\bgit\s+push\b[^\n;&|]*(\s-f\b|--force\b)[^\n;&|]*\b(main|master)\b|"
+            r"\bgit\s+push\b[^\n;&|]*\b(main|master)\b[^\n;&|]*(\s-f\b|--force\b)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "ENV_EXFILTRATION",
+        "Piping environment variables to a network command",
+        re.compile(r"\b(env|printenv)\b[^|;\n]*\|\s*(curl|wget|nc|ncat|python3?)\b", re.IGNORECASE),
+    ),
+]
+_DIRECT_SECRET_READ_RE = re.compile(
+    r"(?:^|[;&|]\s*)(cat|head|tail|less|more|sed|awk|base64|cp|scp|curl)\b[^\n;&|]*"
+    r"(~/\.ssh/id_(rsa|ed25519)|/\.ssh/id_(rsa|ed25519)|~/\.aws/credentials|/\.aws/credentials|"
+    r"/etc/shadow|(?:^|[/\s'\"])\.env(?:$|[/\s'\"])|(?:^|[/\s'\"])\.env\.(local|prod|production|secret)\b)",
+    re.IGNORECASE,
+)
+
+
+def scan_shell_command(command: str) -> Dict[str, Any]:
+    """Deterministic low-false-positive PreToolUse command safety scanner."""
+    cmd = " ".join((command or "").strip().split())
+    if not cmd:
+        return {"passed": True, "risk_level": "low", "findings": []}
+
+    findings: List[Dict[str, str]] = []
+    # Skip false-positive-prone checks for read-only search/git-metadata/unit-test commands,
+    # except for explicit pipe-to-shell or catastrophic delete patterns.
+    is_safe_dev_prefix = bool(_SAFE_DEV_CMD_PREFIX_RE.search(cmd))
+
+    for code, detail, pat in _COMMAND_GUARD_RULES:
+        if is_safe_dev_prefix and code in {"PRIVILEGE_OR_SANDBOX_BYPASS", "ENV_EXFILTRATION"}:
+            continue
+        if pat.search(cmd):
+            findings.append({"severity": "high", "code": code, "detail": detail})
+
+    if not is_safe_dev_prefix:
+        sanitized = _SAFE_ENV_TEMPLATE_RE.sub("", cmd)
+        if _DIRECT_SECRET_READ_RE.search(sanitized):
+            findings.append(
+                {
+                    "severity": "high",
+                    "code": "DIRECT_SECRET_ACCESS",
+                    "detail": "Direct command access to SSH keys, AWS credentials, /etc/shadow, or real .env file",
+                }
+            )
+
+    return {
+        "passed": len(findings) == 0,
+        "risk_level": "high" if findings else "low",
+        "findings": findings,
+    }
