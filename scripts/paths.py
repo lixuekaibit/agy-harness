@@ -123,6 +123,34 @@ def toolbox_registry_path() -> Path:
     return toolbox_dir() / "registry.json"
 
 
+def worktree_registry_path() -> Path:
+    return data_dir() / "worktree_registry.json"
+
+
+def worktree_backups_dir() -> Path:
+    p = data_dir() / "worktree_backups"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def workflow_dir(conversation_id: str, artifact_dir: Optional[str] = None) -> Path:
+    safe_id = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in (conversation_id or "default"))
+    if artifact_dir:
+        wf = Path(artifact_dir).expanduser() / "workflow"
+        try:
+            wf.mkdir(parents=True, exist_ok=True)
+            return wf
+        except OSError:
+            pass
+    fallback = data_dir() / "workflows" / safe_id
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
+def workflow_state_path(conversation_id: str, artifact_dir: Optional[str] = None) -> Path:
+    return workflow_dir(conversation_id, artifact_dir) / "state.json"
+
+
 def runtime_state_path(conversation_id: str, artifact_dir: Optional[str] = None) -> Path:
     safe_id = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in (conversation_id or "default"))
     if artifact_dir:

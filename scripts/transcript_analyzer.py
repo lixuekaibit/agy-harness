@@ -92,6 +92,18 @@ _INTERPRETER_BINARIES = {"python", "python3", "node", "bash", "sh", "zsh"}
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 _WRITE_TOOLS = {"edit_file", "write_file"}
 _LARGE_OUTPUT_BYTES = 20000
+_CODE_FILE_EXTENSIONS = {
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+    ".swift", ".go", ".rs", ".java", ".kt", ".c", ".cc", ".cpp",
+    ".h", ".hpp", ".sh", ".bash", ".zsh", ".rb", ".php", ".cs", ".scala", ".sql",
+}
+_VERIFY_CMD_RE = re.compile(
+    r"\b(pytest|unittest|vitest|jest|mocha|rspec|phpunit|ruff|eslint|tsc|mypy|flake8|pylint|pyright|"
+    r"wt-verify|xcodebuild|mvn|gradle)\b|"
+    r"\b(npm|pnpm|yarn|bun|cargo|go|swift|make|just)\s+(test|check|build|vet|lint|verify)\b|"
+    r"plugin\s+validate|--self-test",
+    re.IGNORECASE,
+)
 
 
 def classify_error_kind(error_text: str, cmd: str = "") -> str:
@@ -397,6 +409,7 @@ def analyze_transcript(
                 "duplicate_reads": 0,
                 "blind_retry_streaks": 0,
                 "large_tool_outputs": 0,
+                "unverified_code_edit": False,
                 "flags": [],
             },
         }
@@ -423,6 +436,8 @@ def analyze_transcript(
     blind_retry_streaks = 0
     last_fail_family = ""
     fail_family_run = 0
+    last_new_code_edit_pos = -1
+    last_new_passing_verify_pos = -1
 
     for pos, step in enumerate(steps):
         if step["index"] > last_step_index:
@@ -453,6 +468,11 @@ def analyze_transcript(
             if step["tool"] in _WRITE_TOOLS:
                 last_fail_family = ""
                 fail_family_run = 0
+                if is_new and not bool(step["is_error"]):
+                    w_args = step["args"]
+                    w_path = _unwrap_json_str(w_args.get("Path") or w_args.get("path") or "").strip()
+                    if w_path and Path(w_path).suffix.lower() in _CODE_FILE_EXTENSIONS:
+                        last_new_code_edit_pos = pos
 
             is_err = bool(step["is_error"])
             if is_err:
@@ -493,7 +513,14 @@ def analyze_transcript(
             elif step["tool"] == "run_command":
                 last_fail_family = ""
                 fail_family_run = 0
+                if is_new:
+                    cmd_ok = normalize_command(step["args"])
+                    if cmd_ok and _VERIFY_CMD_RE.search(cmd_ok):
+                        last_new_passing_verify_pos = pos
 
+    unverified_code_edit = (
+        last_new_code_edit_pos >= 0 and last_new_passing_verify_pos < last_new_code_edit_pos
+    )
     trajectory_flags: List[str] = []
     if blind_retry_streaks > 0:
         trajectory_flags.append("blind_retries")
@@ -503,12 +530,15 @@ def analyze_transcript(
         trajectory_flags.append("large_outputs")
     if failure_taxonomy.get("sandbox_or_permission", 0) > 0:
         trajectory_flags.append("sandbox_blocks")
+    if unverified_code_edit:
+        trajectory_flags.append("unverified_code_edit")
 
     trajectory = {
         "failure_taxonomy": failure_taxonomy,
         "duplicate_reads": duplicate_reads,
         "blind_retry_streaks": blind_retry_streaks,
         "large_tool_outputs": large_tool_outputs,
+        "unverified_code_edit": unverified_code_edit,
         "flags": trajectory_flags,
     }
 

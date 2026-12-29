@@ -20,6 +20,14 @@ from scripts.transcript_analyzer import (
 )
 
 
+_CIRCUIT_BREAKER_DEBUG_STEPS = (
+    "暂停盲目重试，请按以下三步排查后再执行：\n"
+    "1. 取证：核对最近一次完整报错、退出码与环境/参数差异，不靠猜测改命令。\n"
+    "2. 单假设验证：提出唯一根因假设，用最小只读检查或隔离复现证实。\n"
+    "3. 针对性修复：确认根因后再修改代码或切换策略，并验证修复生效。"
+)
+
+
 def _read_stdin_json() -> Dict[str, Any]:
     raw = sys.stdin.read().strip()
     if not raw:
@@ -178,15 +186,10 @@ def handle_pre_tool_use(payload: Dict[str, Any]) -> Dict[str, Any]:
                 decision = "ask"
             if analysis["match_mode"] == "family" and analysis["exact_failures"] < threshold:
                 fam = analysis["family_key"]
-                reason = (
-                    f"agy-harness 熔断提示：同类命令 `{fam}` 无代码修改已连续失败 {failures} 次，"
-                    "建议先排查根因或切换策略后再重试。"
-                )
+                header = f"agy-harness 熔断提示：同类命令 `{fam}` 无代码修改已连续失败 {failures} 次。"
             else:
-                reason = (
-                    f"agy-harness 熔断提示：命令 `{cmd[:120]}` 已连续失败 {failures} 次，"
-                    "建议先排查根因或切换策略后再重试。"
-                )
+                header = f"agy-harness 熔断提示：命令 `{cmd[:120]}` 已连续失败 {failures} 次。"
+            reason = f"{header}\n{_CIRCUIT_BREAKER_DEBUG_STEPS}"
             return {"decision": decision, "reason": reason}
 
     # 3. Stepped P95 incremental budget guard

@@ -20,6 +20,7 @@ from scripts.paths import (
 from scripts.skills_opt import list_plugin_skill_names, record_skill_run
 from scripts.store import load_store, now_iso, record_injection_outcomes
 from scripts.transcript_analyzer import analyze_transcript
+from scripts.workflow_cli import touch_workflow_heartbeat
 
 GENERIC_REGRESSION_STOPWORDS: Set[str] = {
     "run_command",
@@ -239,6 +240,8 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
     )
     counted_skills.update(newly_counted_skills)
 
+    wf_hb = touch_workflow_heartbeat(conv_id, artifact_dir or None)
+
     anomaly = (
         (new_errors >= 2)
         or (new_errors >= 1 and metrics["tool_errors"] >= 2)
@@ -260,6 +263,9 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
         "active_skills": list(metrics.get("active_skills", [])),
         "failure_taxonomy": dict(metrics.get("failure_taxonomy", {})),
         "trajectory_flags": list(metrics.get("trajectory", {}).get("flags", [])),
+        "unverified_code_edit": bool(metrics.get("trajectory", {}).get("unverified_code_edit", False)),
+        "workflow_active": bool(wf_hb.get("active", False)),
+        "workflow_stage": str(wf_hb.get("stage", "")),
         "injected_exp_ids": injected_ids,
         "demoted_exp_ids": outcome.get("demoted", []),
         "promoted_from_canary": outcome.get("promoted_from_canary", []),

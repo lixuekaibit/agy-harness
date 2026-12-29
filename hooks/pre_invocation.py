@@ -13,6 +13,7 @@ if str(ROOT) not in sys.path:
 from scripts.paths import runtime_state_path
 from scripts.retrieve import retrieve_for_pre_invocation
 from scripts.transcript_analyzer import detect_user_correction
+from scripts.workflow_cli import format_workflow_anchor
 
 
 def _read_stdin_json() -> Dict[str, Any]:
@@ -86,28 +87,35 @@ def handle_pre_invocation(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     already_injected = set(state.get("injected_exp_ids", []))
     res = retrieve_for_pre_invocation(cwd, user_input, exclude_ids=already_injected)
+    anchor = format_workflow_anchor(conv_id, artifact_dir or None)
+    anchor_text = anchor.get("text", "")
+    anchor_md = anchor.get("user_markdown", "")
     buckets.append(bucket)
     state["injected_buckets"] = buckets[-20:]
 
-    if not res["items"]:
+    if not res["items"] and not anchor_text:
         _save_state(state_file, state)
         return {}
 
-    new_ids = [item["id"] for item in res["items"]]
-    step_num = int(payload.get("initialNumSteps", 0))
-    injected_at = dict(state.get("injected_at_step", {}))
-    for eid in new_ids:
-        injected_at.setdefault(eid, step_num)
-    state["injected_at_step"] = injected_at
-    state["injected_exp_ids"] = sorted(already_injected | set(new_ids))
+    if res["items"]:
+        new_ids = [item["id"] for item in res["items"]]
+        step_num = int(payload.get("initialNumSteps", 0))
+        injected_at = dict(state.get("injected_at_step", {}))
+        for eid in new_ids:
+            injected_at.setdefault(eid, step_num)
+        state["injected_at_step"] = injected_at
+        state["injected_exp_ids"] = sorted(already_injected | set(new_ids))
     _save_state(state_file, state)
+
+    sys_parts = [p for p in (anchor_text, res["text"]) if p]
+    md_parts = [p for p in (anchor_md, res["user_markdown"]) if p]
 
     return {
         "injectSteps": [
             {
                 "systemMessage": {
-                    "systemMessage": res["text"],
-                    "metadata": {"user_markdown": res["user_markdown"]},
+                    "systemMessage": "\n".join(sys_parts),
+                    "metadata": {"user_markdown": " | ".join(md_parts)},
                 }
             }
         ]
