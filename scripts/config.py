@@ -64,6 +64,18 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "trigger_eval_min_positive": 3,
         "trigger_eval_min_negative": 3,
     },
+    "workflow": {
+        "anchor_max_bytes": 300,
+        "max_active_worktrees": 4,
+        "worktree_dir_name": ".worktrees",
+        "branch_prefix": "harness/",
+        "worktree_auto_clean_hours": 24,
+        "worktree_auto_clean_merged": True,
+        "git_hook_timeout_sec": 1.5,
+        "unverified_edit_check_enabled": True,
+        "diff_max_lines": 120,
+        "diff_max_chars": 6000,
+    },
 }
 
 

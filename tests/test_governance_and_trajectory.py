@@ -95,6 +95,9 @@ class GovernanceAndTrajectoryTests(unittest.TestCase):
         )
         self.assertEqual(tripped["decision"], "ask")
         self.assertIn("已连续失败 3 次", tripped["reason"])
+        self.assertIn("1. 取证", tripped["reason"])
+        self.assertIn("2. 单假设验证", tripped["reason"])
+        self.assertIn("3. 针对性修复", tripped["reason"])
 
         # Intervening edit_file resets blind retry streak
         lines.append({"index": 4, "type": "GENERIC", "tool": "edit_file", "args": {"Path": "/tmp/a.swift"}, "status": "DONE", "output": "ok"})

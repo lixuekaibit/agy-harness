@@ -157,6 +157,9 @@ class RetrievalAndHooksTests(unittest.TestCase):
         )
         self.assertEqual(cb["decision"], "ask")
         self.assertIn("已连续失败 3 次", cb["reason"])
+        self.assertIn("1. 取证", cb["reason"])
+        self.assertIn("2. 单假设验证", cb["reason"])
+        self.assertIn("3. 针对性修复", cb["reason"])
 
         # Different command passes freely.
         cb_ok = handle_pre_tool_use(
@@ -256,6 +259,9 @@ class RetrievalAndHooksTests(unittest.TestCase):
         )
         self.assertEqual(cb["decision"], "ask")
         self.assertIn("已连续失败 3 次", cb["reason"])
+        self.assertIn("1. 取证", cb["reason"])
+        self.assertIn("2. 单假设验证", cb["reason"])
+        self.assertIn("3. 针对性修复", cb["reason"])
 
         # Appending a successful run_command resets consecutive failure streak.
         lines.extend(

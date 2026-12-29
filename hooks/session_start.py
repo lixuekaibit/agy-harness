@@ -12,6 +12,7 @@ if str(ROOT) not in sys.path:
 
 from scripts.paths import pending_slices_dir, runtime_state_path
 from scripts.retrieve import retrieve_for_session_start
+from scripts.workflow_cli import sweep_worktrees_for_session_start
 
 
 def _count_pending_slices() -> int:
@@ -55,6 +56,8 @@ def handle_session_start(payload: Dict[str, Any]) -> Dict[str, Any]:
     res = retrieve_for_session_start(cwd)
     injected_ids = [item["id"] for item in res["items"]]
     pending_count = _count_pending_slices()
+    wt_sweep = sweep_worktrees_for_session_start(cwd, conv_id)
+    wt_banner = str(wt_sweep.get("user_markdown", "") or "")
     state_file = runtime_state_path(conv_id, artifact_dir or None)
     _save_state(
         state_file,
@@ -70,8 +73,16 @@ def handle_session_start(payload: Dict[str, Any]) -> Dict[str, Any]:
         },
     )
 
+    extra_notices = []
+    if pending_count > 0:
+        extra_notices.append(
+            f"待反思切片: {pending_count} 条，可运行 /agy-harness:harness-reflect"
+        )
+    if wt_banner:
+        extra_notices.append(wt_banner)
+
     if not res["items"]:
-        if pending_count <= 0:
+        if not extra_notices:
             return {}
         return {
             "injectSteps": [
@@ -79,10 +90,7 @@ def handle_session_start(payload: Dict[str, Any]) -> Dict[str, Any]:
                     "systemMessage": {
                         "systemMessage": "",
                         "metadata": {
-                            "user_markdown": (
-                                f"agy-harness 检测到 {pending_count} 条待反思异常切片，"
-                                "可运行 /agy-harness:harness-reflect 提炼经验"
-                            )
+                            "user_markdown": " | ".join(extra_notices)
                         },
                     }
                 }
@@ -90,8 +98,8 @@ def handle_session_start(payload: Dict[str, Any]) -> Dict[str, Any]:
         }
 
     user_md = res["user_markdown"]
-    if pending_count > 0:
-        user_md = f"{user_md} | 待反思切片: {pending_count} 条，可运行 /agy-harness:harness-reflect"
+    if extra_notices:
+        user_md = f"{user_md} | {' | '.join(extra_notices)}"
 
     return {
         "injectSteps": [
